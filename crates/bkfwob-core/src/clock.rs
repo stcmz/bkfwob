@@ -56,7 +56,7 @@ fn exchange_tz() -> TimeZone {
 
 /// The exchange-local calendar date of an instant.
 pub fn exchange_date(at: Timestamp) -> Date {
-    at.to_zoned(exchange_tz()).date()
+    at.to_zoned_datetime(exchange_tz()).date()
 }
 
 #[cfg(test)]

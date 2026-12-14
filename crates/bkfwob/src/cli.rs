@@ -310,11 +310,11 @@ fn parse_bound(text: &str, end: bool) -> Result<Timestamp> {
     if text.contains(['T', ' '])
         && let Ok(dt) = text.parse::<DateTime>()
     {
-        return Ok(dt.to_zoned(tz)?.timestamp());
+        return Ok(dt.to_zoned_datetime(tz)?.timestamp());
     }
     if let Ok(date) = text.parse::<Date>() {
         let date = if end { date.tomorrow()? } else { date };
-        return Ok(date.to_zoned(tz)?.timestamp());
+        return Ok(date.to_zoned_datetime(tz)?.timestamp());
     }
     bail!("`{text}` is not a date (2026-10-05), a local time (2026-10-05T09:30), or an instant")
 }
@@ -340,9 +340,9 @@ fn in_range(t: Timestamp, range: &Range) -> bool {
 pub(crate) fn today_start() -> Timestamp {
     let tz = exchange_tz();
     Timestamp::now()
-        .to_zoned(tz.clone())
+        .to_zoned_datetime(tz.clone())
         .date()
-        .to_zoned(tz)
+        .to_zoned_datetime(tz)
         .map(|z| z.timestamp())
         .unwrap_or_else(|_| Timestamp::now())
 }

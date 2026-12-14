@@ -165,7 +165,9 @@ pub fn opt(v: Option<f64>) -> String {
 /// Exchange-local wall time.
 pub fn time(t: Timestamp) -> String {
     let tz = TimeZone::get(EXCHANGE_TZ).unwrap_or(TimeZone::UTC);
-    t.to_zoned(tz).strftime("%Y-%m-%d %H:%M:%S").to_string()
+    t.to_zoned_datetime(tz)
+        .strftime("%Y-%m-%d %H:%M:%S")
+        .to_string()
 }
 
 pub fn account(a: &Account) -> Rows {
