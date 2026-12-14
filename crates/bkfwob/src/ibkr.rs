@@ -339,7 +339,10 @@ pub mod map {
             && !time.contains(' ')
         {
             let dt = DateTime::strptime("%Y%m%d %H:%M:%S", format!("{date} {time}")).ok()?;
-            return dt.to_zoned(TimeZone::UTC).ok().map(|z| z.timestamp());
+            return dt
+                .to_zoned_datetime(TimeZone::UTC)
+                .ok()
+                .map(|z| z.timestamp());
         }
         let mut parts = text.split_whitespace();
         let date = parts.next()?;
@@ -349,7 +352,7 @@ pub mod map {
             .and_then(|name| TimeZone::get(name).ok())
             .unwrap_or_else(|| TimeZone::get(EXCHANGE_TZ).unwrap_or(TimeZone::UTC));
         let dt = DateTime::strptime("%Y%m%d %H:%M:%S", format!("{date} {time}")).ok()?;
-        dt.to_zoned(tz).ok().map(|z| z.timestamp())
+        dt.to_zoned_datetime(tz).ok().map(|z| z.timestamp())
     }
 
     pub fn fill(data: &ExecutionData, commission: Option<f64>, now: Timestamp) -> Fill {
@@ -759,7 +762,7 @@ impl Broker for IbkrBroker {
         let filter = ExecutionFilter {
             account_code: self.account.clone(),
             time: since
-                .to_zoned(jiff::tz::TimeZone::UTC)
+                .to_zoned_datetime(jiff::tz::TimeZone::UTC)
                 .strftime("%Y%m%d-%H:%M:%S")
                 .to_string(),
             ..ExecutionFilter::default()
