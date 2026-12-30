@@ -176,7 +176,13 @@ pub fn assess(limits: &Limits, spec: &OrderSpec, s: &Snapshot) -> Result<Assessm
     if limits.collar_pct > 0.0
         && let Some(limit) = spec.kind.limit_price()
     {
-        let market = need_quote("for the limit-price collar")?;
+        // A stop-limit's limit only works once the stop has traded, so it is collared against
+        // the stop price, not today's market: a breakout buy stop-limit far above the market is
+        // ordinary, a limit far through its own stop is the fat finger.
+        let (market, against) = match spec.kind {
+            OrderKind::StopLimit { stop, .. } => (stop, "its stop"),
+            _ => (need_quote("for the limit-price collar")?, "the market"),
+        };
         let band = limits.collar_pct / 100.0;
         let through = match spec.side {
             Side::Buy => limit > market * (1.0 + band),
@@ -186,7 +192,7 @@ pub fn assess(limits: &Limits, spec: &OrderSpec, s: &Snapshot) -> Result<Assessm
             return refuse(
                 RefusalCode::Collar,
                 format!(
-                    "{} limit {limit} is more than {}% through the market ({market})",
+                    "{} limit {limit} is more than {}% through {against} ({market})",
                     spec.side, limits.collar_pct
                 ),
             );
@@ -528,6 +534,26 @@ mod tests {
             holder
                 .run(&spec(Side::Sell, 1.0, OrderKind::Limit { limit: 150.0 }))
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_stop_limit_is_collared_against_its_stop_not_the_market() {
+        let case = Case::new();
+        // A breakout buy stop-limit 20% above the market, limit just over the stop: ordinary.
+        let breakout = OrderKind::StopLimit {
+            stop: 120.0,
+            limit: 121.0,
+        };
+        assert!(case.run(&spec(Side::Buy, 1.0, breakout)).is_ok());
+        // The limit far through its own stop is the fat finger.
+        let fat = OrderKind::StopLimit {
+            stop: 120.0,
+            limit: 130.0,
+        };
+        assert_eq!(
+            case.run(&spec(Side::Buy, 1.0, fat)),
+            Err(RefusalCode::Collar)
         );
     }
 

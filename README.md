@@ -91,7 +91,7 @@ errors. State (journals, the id sequence, the `HALT` file) lives in `BKFWOB_STAT
 Talks to IB Gateway or TWS (Gateway ports 4002 paper / 4001 live by default; client id 17, kept
 stable because IB only lets the placing client change an order). Our client order id rides in
 IB's `orderRef`, which is how an order of unknown fate is found again. Paper or live is read
-from the account id (`DU…` is paper), never from the port. Market orders outside regular hours,
+from the account id (`DU…` or `DF…` is paper), never from the port. Market orders outside regular hours,
 notional quantities and fractional shares are refused up front. Quotes carry the last trade's
 time, so on a closed market a market order is refused as stale.
 

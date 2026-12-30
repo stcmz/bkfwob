@@ -89,7 +89,7 @@ pub mod map {
     }
 
     pub fn mode_of(account: &str) -> Mode {
-        if account.starts_with('D') {
+        if account.starts_with("DU") || account.starts_with("DF") {
             Mode::Paper
         } else {
             Mode::Live
@@ -219,7 +219,14 @@ pub mod map {
                 Action::Buy => Side::Buy,
                 _ => Side::Sell,
             },
-            qty: Qty::Shares(ib.total_quantity),
+            // A completed order (from `completed_orders`) arrives with IB order id -1, no status
+            // message and, once filled, a total quantity of 0; its progress is in
+            // `filled_quantity`.
+            qty: Qty::Shares(if ib.total_quantity > 0.0 {
+                ib.total_quantity
+            } else {
+                ib.filled_quantity
+            }),
             kind: kind(ib)?,
             tif: match ib.tif {
                 TimeInForce::GoodTillCanceled => Tif::Gtc,
@@ -235,11 +242,11 @@ pub mod map {
         };
         let (kind_status, filled, avg) = match status {
             Some(s) => (&s.status, s.filled, s.average_fill_price),
-            None => (&data.order_state.status, 0.0, None),
+            None => (&data.order_state.status, ib.filled_quantity, None),
         };
         Some(Order {
             client_id: client_id(&ib.order_ref, ib.perm_id),
-            broker_id: Some(data.order_id.to_string()),
+            broker_id: (data.order_id > 0).then(|| data.order_id.to_string()),
             spec,
             status: self::status(kind_status, filled),
             filled_qty: filled,
@@ -973,6 +980,40 @@ mod tests {
         assert_eq!(map::mode_of("DU1234567"), Mode::Paper);
         assert_eq!(map::mode_of("DF1234567"), Mode::Paper);
         assert_eq!(map::mode_of("U1234567"), Mode::Live);
+        // Anything else D-something is not a known paper prefix: treated as live, which the
+        // paper config then refuses.
+        assert_eq!(map::mode_of("D1234567"), Mode::Live);
+    }
+
+    #[test]
+    fn a_completed_order_reports_what_it_filled_not_a_zero_quantity() {
+        // As `completed_orders` delivers a filled order: id -1, total 0, no status message.
+        let id = ClientOrderId::new("bk-20261230-0004");
+        let mut order = map::order(
+            &OrderSpec::new(
+                Instrument::stock("SPY"),
+                Side::Buy,
+                Qty::Shares(2.0),
+                OrderKind::Limit { limit: 729.7 },
+            ),
+            &id,
+            "DU1",
+        );
+        order.total_quantity = 0.0;
+        order.filled_quantity = 2.0;
+        let mut data = OrderData {
+            order_id: -1,
+            contract: map::contract(&Instrument::stock("SPY")),
+            order,
+            ..OrderData::default()
+        };
+        data.order_state.status = OrderStatusKind::Filled;
+        let o = map::order_from(&data, None, jiff::Timestamp::UNIX_EPOCH).unwrap();
+        assert_eq!(o.client_id, id);
+        assert_eq!(o.spec.qty, Qty::Shares(2.0));
+        assert_eq!(o.filled_qty, 2.0);
+        assert_eq!(o.status, OrderStatus::Filled);
+        assert_eq!(o.broker_id, None, "-1 is IB's placeholder, not an order id");
     }
 
     #[test]
