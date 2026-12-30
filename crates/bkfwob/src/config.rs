@@ -213,6 +213,46 @@ mod tests {
         assert!(Config::parse("[limits]\ncollar_pct = 150.0\n").is_err());
     }
 
+    /// Every key the config accepts, as `section.key`, from serializing one with every optional
+    /// key filled in (serde skips a `None`).
+    fn every_key() -> Vec<String> {
+        let mut config = Config::default();
+        config.ibkr.port = Some(4002);
+        config.ibkr.account = Some("DU1".into());
+        config.state.dir = Some(PathBuf::from("x"));
+        let value = toml::Value::try_from(&config).unwrap();
+        let mut keys = Vec::new();
+        for (section, table) in value.as_table().unwrap() {
+            for key in table.as_table().unwrap().keys() {
+                keys.push(format!("{section}.{key}"));
+            }
+        }
+        keys
+    }
+
+    #[test]
+    fn the_shipped_example_documents_every_key() {
+        // Each key appears in its section, set or commented out (`# key = ...`).
+        let mut documented = std::collections::HashSet::new();
+        let mut section = String::new();
+        for line in include_str!("../../../config.example.toml").lines() {
+            let line = line.trim().trim_start_matches('#').trim();
+            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                section = name.to_string();
+            } else if let Some((key, _)) = line.split_once('=') {
+                documented.insert(format!("{section}.{}", key.trim()));
+            }
+        }
+        let missing: Vec<_> = every_key()
+            .into_iter()
+            .filter(|k| !documented.contains(k))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "config.example.toml is missing {missing:?}"
+        );
+    }
+
     #[test]
     fn the_shipped_example_parses() {
         let config = Config::parse(include_str!("../../../config.example.toml"))

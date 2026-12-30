@@ -140,13 +140,27 @@ impl OrderBook {
             current.avg_fill_price
         };
         let broker_id = incoming.broker_id.clone().or(current.broker_id.take());
+        // The broker does not echo our tag back; keep the one we sent.
+        let mut spec = incoming.spec.clone();
+        if spec.tag.is_none() {
+            spec.tag = current.spec.tag.take();
+        }
+        // Nor does a report that lost the size (journals from before 0.1.1 hold IB completed
+        // orders recorded with a quantity of 0) shrink the order to nothing.
+        if spec.qty.value() <= 0.0 {
+            spec.qty = current.spec.qty;
+        }
         *current = Order {
             filled_qty: filled,
             avg_fill_price: avg,
             broker_id,
             reason: incoming.reason.clone().or(current.reason.take()),
+            spec,
             ..incoming
         };
+        if current.avg_fill_price.is_none() {
+            current.avg_fill_price = vwap(&self.fills, &current.client_id);
+        }
         anomaly
     }
 
@@ -155,7 +169,25 @@ impl OrderBook {
         if !self.exec_ids.insert(fill.exec_id.clone()) {
             return false;
         }
+        // A broker that reports a finished order without its average price (IB's completed
+        // orders) gets one from the fills.
+        // (Also when the price it has was one we worked out from the earlier fills.)
+        let id = fill.client_id.clone();
+        let before = vwap(&self.fills, &id);
         self.fills.push(fill);
+        if let Some(t) = self.orders.get_mut(&id) {
+            if t.order.avg_fill_price.is_none() || t.order.avg_fill_price == before {
+                t.order.avg_fill_price = vwap(&self.fills, &id);
+            }
+            // The executions are the ground truth for how much filled.
+            let executed: f64 = self
+                .fills
+                .iter()
+                .filter(|f| f.client_id == id)
+                .map(|f| f.qty)
+                .sum();
+            t.order.filled_qty = t.order.filled_qty.max(executed);
+        }
         true
     }
 
@@ -216,6 +248,15 @@ impl OrderBook {
             .map(|t| t.est_notional)
             .fold(0.0, |a, b| a + b)
     }
+}
+
+/// The volume-weighted price of the fills recorded for one order, if it has any.
+fn vwap(fills: &[Fill], id: &ClientOrderId) -> Option<f64> {
+    let (qty, value) = fills
+        .iter()
+        .filter(|f| f.client_id == *id)
+        .fold((0.0, 0.0), |(q, v), f| (q + f.qty, v + f.qty * f.price));
+    (qty > 0.0).then(|| value / qty)
 }
 
 #[cfg(test)]
@@ -338,6 +379,41 @@ mod tests {
         assert!(book.add_fill(fill.clone()));
         assert!(!book.add_fill(fill));
         assert_eq!(book.fills().len(), 1);
+    }
+
+    #[test]
+    fn a_bare_finished_report_keeps_our_tag_and_gets_its_price_from_the_fills() {
+        let mut sent = request("a");
+        sent.spec.tag = Some("stop".into());
+        let mut book = OrderBook::default();
+        book.apply(&record(
+            0,
+            Entry::Intent {
+                request: sent.clone(),
+                est_notional: 1.0,
+            },
+        ));
+        // The broker reports it filled, without our tag and without an average price.
+        let mut done = Order::new(&request("a"), OrderStatus::Filled, t(1));
+        done.filled_qty = 100.0;
+        book.update(done, t(1));
+        let fill = |id: &str, qty: f64, price: f64| Fill {
+            exec_id: id.into(),
+            client_id: ClientOrderId::new("a"),
+            broker_order_id: None,
+            instrument: Instrument::stock("AAPL"),
+            side: Side::Buy,
+            qty,
+            price,
+            commission: None,
+            time: t(1),
+        };
+        book.add_fill(fill("e1", 60.0, 10.0));
+        book.add_fill(fill("e2", 40.0, 11.0));
+        let order = &book.get(&ClientOrderId::new("a")).unwrap().order;
+        assert_eq!(order.spec.tag.as_deref(), Some("stop"));
+        let avg = order.avg_fill_price.unwrap();
+        assert!((avg - 10.4).abs() < 1e-9, "{avg}");
     }
 
     #[test]
