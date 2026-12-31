@@ -48,6 +48,9 @@ pub struct Desk<B: Broker> {
     limits: Limits,
     clock: SharedClock,
     grace: SignedDuration,
+    /// Whether the id sequence has been moved past the ids the broker knows, which happens once,
+    /// before this desk's first order.
+    ids_synced: bool,
 }
 
 /// A guardrail verdict on an order that has not been sent.
@@ -105,6 +108,7 @@ impl<B: Broker> Desk<B> {
             limits,
             clock,
             grace: DEFAULT_GRACE,
+            ids_synced: false,
         };
         desk.refresh()?;
         Ok(desk)
@@ -342,8 +346,29 @@ impl<B: Broker> Desk<B> {
         self.send(&spec, qty * price).map(Some)
     }
 
+    /// Moves the id sequence past every `bk-...-NNNN` id the broker knows. The sequence lives in
+    /// the state directory; a new or deleted one would start again at 1 and reuse ids the
+    /// account has already seen, which makes a lookup by id find someone else's order and
+    /// attributes old fills to a new one.
+    fn sync_ids(&mut self) -> Result<()> {
+        if self.ids_synced {
+            return Ok(());
+        }
+        let known = self
+            .broker
+            .known_client_ids()
+            .context("listing the order ids the broker knows")?;
+        let highest = known.iter().filter_map(|id| id.sequence()).max();
+        if let Some(highest) = highest {
+            self.state.raise_sequence(highest)?;
+        }
+        self.ids_synced = true;
+        Ok(())
+    }
+
     /// Journals the intent, sends, and classifies the outcome. Guardrails are the caller's job.
     fn send(&mut self, spec: &OrderSpec, est_notional: f64) -> Result<Order> {
+        self.sync_ids()?;
         let request = OrderRequest {
             client_id: self.state.next_client_id(self.now())?,
             spec: spec.clone(),

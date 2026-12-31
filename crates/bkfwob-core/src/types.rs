@@ -241,6 +241,16 @@ impl ClientOrderId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+    /// The sequence number of one of our own ids (`bk-YYYYMMDD-NNNN`), `None` for anything else
+    /// (`ib-<permId>` for an order placed elsewhere).
+    pub fn sequence(&self) -> Option<u64> {
+        let rest = self.0.strip_prefix("bk-")?;
+        let (date, n) = rest.split_once('-')?;
+        if date.len() != 8 || !date.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        n.parse().ok()
+    }
 }
 
 impl fmt::Display for ClientOrderId {

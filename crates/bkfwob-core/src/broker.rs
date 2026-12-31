@@ -225,6 +225,20 @@ pub trait Broker: Send {
     fn cancel_all(&mut self) -> Result<(), BrokerError>;
     /// The next unsolicited event, waiting up to `timeout`.
     fn next_event(&mut self, timeout: Duration) -> Result<Option<BrokerEvent>, BrokerError>;
+    /// Every client order id the broker still knows: working orders, orders finished recently and
+    /// recent fills. Used so a fresh state directory never hands out an id the account has
+    /// already seen. The default reads working orders and the last week's fills; an adapter that
+    /// can list finished orders should add them.
+    fn known_client_ids(&mut self) -> Result<Vec<ClientOrderId>, BrokerError> {
+        let since = Timestamp::now() - jiff::SignedDuration::from_hours(7 * 24);
+        let mut ids: Vec<ClientOrderId> = self
+            .open_orders()?
+            .into_iter()
+            .map(|o| o.client_id)
+            .collect();
+        ids.extend(self.fills(since)?.into_iter().map(|f| f.client_id));
+        Ok(ids)
+    }
 }
 
 impl<B: Broker + ?Sized> Broker for Box<B> {
@@ -266,6 +280,9 @@ impl<B: Broker + ?Sized> Broker for Box<B> {
     }
     fn next_event(&mut self, timeout: Duration) -> Result<Option<BrokerEvent>, BrokerError> {
         (**self).next_event(timeout)
+    }
+    fn known_client_ids(&mut self) -> Result<Vec<ClientOrderId>, BrokerError> {
+        (**self).known_client_ids()
     }
 }
 

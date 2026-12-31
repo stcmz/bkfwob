@@ -99,6 +99,11 @@ impl StateDir {
         }
     }
 
+    /// Raises the sequence to at least `floor`, so the next id is above it. Never lowers it.
+    pub fn raise_sequence(&self, floor: u64) -> Result<()> {
+        self.with_sequence(|last| last.max(floor)).map(|_| ())
+    }
+
     /// A fresh client order id, `bk-YYYYMMDD-NNNN`.
     ///
     /// The sequence is global and only ever grows, held in a file under an exclusive lock, so two
@@ -106,6 +111,14 @@ impl StateDir {
     /// one. Reuse would be dangerous, not just untidy: a broker looking up a reused id finds the
     /// wrong order.
     pub fn next_client_id(&self, now: Timestamp) -> Result<ClientOrderId> {
+        let next = self.with_sequence(|last| last + 1)?;
+        let date = exchange_date(now).strftime("%Y%m%d");
+        Ok(ClientOrderId::new(format!("bk-{date}-{next:04}")))
+    }
+
+    /// Replaces the sequence `last` with `change(last)` under the file's exclusive lock, durably,
+    /// and returns the new value.
+    fn with_sequence(&self, change: impl FnOnce(u64) -> u64) -> Result<u64> {
         let path = self.scope.join("seq");
         let mut file = OpenOptions::new()
             .read(true)
@@ -124,14 +137,15 @@ impl StateDir {
                 .parse()
                 .with_context(|| format!("corrupt id sequence in {}", path.display()))?
         };
-        let next = last + 1;
-        file.seek(SeekFrom::Start(0))?;
-        file.set_len(0)?;
-        write!(file, "{next}")?;
-        file.sync_all()?;
+        let next = change(last);
+        if next != last {
+            file.seek(SeekFrom::Start(0))?;
+            file.set_len(0)?;
+            write!(file, "{next}")?;
+            file.sync_all()?;
+        }
         FileExt::unlock(&file)?;
-        let date = exchange_date(now).strftime("%Y%m%d");
-        Ok(ClientOrderId::new(format!("bk-{date}-{next:04}")))
+        Ok(next)
     }
 }
 

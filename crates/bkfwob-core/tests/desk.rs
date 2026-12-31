@@ -533,3 +533,23 @@ fn flatten_works_while_halted_and_past_the_caps() {
     );
     assert!(r.desk.flatten("AAPL").unwrap().is_none(), "already flat");
 }
+
+/// A new (or deleted) state directory starts its sequence again, but the account remembers the
+/// ids it has seen: the first order goes past them instead of reusing one, which would make a
+/// lookup by id find the old order and pin its fills on the new one.
+#[test]
+fn a_fresh_state_directory_does_not_reuse_ids_the_account_has_seen() {
+    let mut r = rig();
+    r.desk.place(&limit_buy(1.0)).unwrap();
+    let second = r.desk.place(&limit_buy(1.0)).unwrap();
+    assert_eq!(second.client_id.as_str(), "bk-20261005-0002");
+    // The same account, reached from a state directory that has never placed anything.
+    let saved = r.dir.path().join("fake.json");
+    r.fake().save(&saved).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let broker = FakeBroker::load_or_new(&saved, r.clock.clone(), 100_000.0).unwrap();
+    let state = StateDir::open(elsewhere.path(), "fake-paper").unwrap();
+    let mut fresh = Desk::open(broker, state, Limits::default(), r.clock.clone()).unwrap();
+    let third = fresh.place(&limit_buy(1.0)).unwrap();
+    assert_eq!(third.client_id.as_str(), "bk-20261005-0003");
+}
