@@ -19,7 +19,7 @@ ibkr = ["dep:ibapi", "dep:time"]
 mcp = ["dep:rmcp", "dep:schemars", "dep:tokio"]
 
 [dependencies]
-bkfwob-core = { version = "0.2.0", path = "../bkfwob-core" }
+bkfwob-core = { version = "0.3.0", path = "../bkfwob-core" }
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
 ibapi = { version = "6.3", optional = true, default-features = false, features = ["sync"] }
