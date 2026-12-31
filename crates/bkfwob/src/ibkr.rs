@@ -69,7 +69,7 @@ pub mod map {
     };
     use jiff::Timestamp;
     use jiff::civil::DateTime;
-    use jiff::tz::TimeZone;
+    use jiff::tz::{TimeZone, TimeZoneDatabase};
 
     /// The contract to send an order or a request for. Anything but a stock must have been looked
     /// up first (see [`queries`]).
@@ -279,9 +279,17 @@ pub mod map {
         })
     }
 
+    /// A time zone by the name IB uses. Those are often the older ones, such as `US/Central`, which
+    /// Debian and Ubuntu leave out of the system's zone data; jiff's own copy has them all.
+    fn zone(name: &str) -> Option<TimeZone> {
+        TimeZone::get(name)
+            .or_else(|_| TimeZoneDatabase::bundled().get(name))
+            .ok()
+    }
+
     /// `20261231:0930-20261231:1600` in the zone IB names; `20270101:CLOSED` is no session.
     pub fn hours(entries: &[String], zone: &str) -> Vec<Span> {
-        let Ok(tz) = TimeZone::get(zone) else {
+        let Some(tz) = self::zone(zone) else {
             return Vec::new();
         };
         let at = |text: &str| {
@@ -665,7 +673,7 @@ pub mod map {
         let time = parts.next()?;
         let tz = parts
             .next()
-            .and_then(|name| TimeZone::get(name).ok())
+            .and_then(zone)
             .unwrap_or_else(|| TimeZone::get(EXCHANGE_TZ).unwrap_or(TimeZone::UTC));
         let dt = DateTime::strptime("%Y%m%d %H:%M:%S", format!("{date} {time}")).ok()?;
         dt.to_zoned_datetime(tz).ok().map(|z| z.timestamp())
