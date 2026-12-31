@@ -30,11 +30,12 @@ use bkfwob_core::types::{
     Account, ClientOrderId, Fill, Instrument, Mode, Order, OrderRequest, OrderSpec, Position,
     Quote, Tif,
 };
-use ibapi::accounts::types::AccountGroup;
+use ibapi::accounts::AccountGroup;
 use ibapi::accounts::{AccountSummaryResult, PositionUpdate};
 use ibapi::client::blocking::Client;
 use ibapi::orders::{
-    CancelOrder, ExecutionFilter, Executions, OrderData, OrderUpdate, Orders, PlaceOrder,
+    ApiOnly, CancelOrder, CompletedOrder, ExecutionFilter, Executions, OrderData, OrderUpdate,
+    Orders, PlaceOrder,
 };
 use ibapi::subscriptions::SubscriptionItem;
 use jiff::Timestamp;
@@ -54,7 +55,8 @@ pub mod map {
     use ibapi::contracts::{Contract, Currency, Exchange, SecurityType, Symbol};
     use ibapi::market_data::realtime::TickTypes;
     use ibapi::orders::{
-        Action, ExecutionData, ExecutionSide, OrderData, OrderStatusKind, TimeInForce,
+        Action, CompletedOrder, ExecutionData, ExecutionSide, OrderData, OrderStatusKind,
+        OrderType, TimeInForce,
     };
     use jiff::Timestamp;
     use jiff::civil::DateTime;
@@ -63,7 +65,7 @@ pub mod map {
     pub fn contract(instrument: &Instrument) -> Contract {
         let mut contract = Contract {
             symbol: Symbol(instrument.symbol.replace('.', " ")),
-            security_type: SecurityType::Stock,
+            security_type: Some(SecurityType::Stock),
             exchange: Exchange(instrument.exchange.clone()),
             currency: Currency(instrument.currency.clone()),
             ..Contract::default()
@@ -120,22 +122,22 @@ pub mod map {
             ..ibapi::orders::Order::default()
         };
         match spec.kind {
-            OrderKind::Market => order.order_type = "MKT".into(),
+            OrderKind::Market => order.order_type = Some(OrderType::Market),
             OrderKind::Limit { limit } => {
-                order.order_type = "LMT".into();
+                order.order_type = Some(OrderType::Limit);
                 order.limit_price = Some(limit);
             }
             OrderKind::Stop { stop } => {
-                order.order_type = "STP".into();
+                order.order_type = Some(OrderType::Stop);
                 order.aux_price = Some(stop);
             }
             OrderKind::StopLimit { stop, limit } => {
-                order.order_type = "STP LMT".into();
+                order.order_type = Some(OrderType::StopLimit);
                 order.aux_price = Some(stop);
                 order.limit_price = Some(limit);
             }
             OrderKind::Trailing { trail } => {
-                order.order_type = "TRAIL".into();
+                order.order_type = Some(OrderType::TrailingStop);
                 match trail {
                     Trail::Amount(a) => order.aux_price = Some(a),
                     Trail::Percent(p) => order.trailing_percent = Some(p),
@@ -180,19 +182,19 @@ pub mod map {
 
     fn kind(order: &ibapi::orders::Order) -> Option<OrderKind> {
         let price = |p: Option<f64>| p.filter(|v| v.is_finite() && *v > 0.0);
-        Some(match order.order_type.as_str() {
-            "MKT" => OrderKind::Market,
-            "LMT" => OrderKind::Limit {
+        Some(match order.order_type.as_ref()? {
+            OrderType::Market => OrderKind::Market,
+            OrderType::Limit => OrderKind::Limit {
                 limit: price(order.limit_price)?,
             },
-            "STP" => OrderKind::Stop {
+            OrderType::Stop => OrderKind::Stop {
                 stop: price(order.aux_price)?,
             },
-            "STP LMT" => OrderKind::StopLimit {
+            OrderType::StopLimit => OrderKind::StopLimit {
                 stop: price(order.aux_price)?,
                 limit: price(order.limit_price)?,
             },
-            "TRAIL" => OrderKind::Trailing {
+            OrderType::TrailingStop => OrderKind::Trailing {
                 trail: match price(order.trailing_percent) {
                     Some(p) => Trail::Percent(p),
                     None => Trail::Amount(price(order.aux_price)?),
@@ -202,31 +204,19 @@ pub mod map {
         })
     }
 
-    /// The bkfwob view of an IB order, or `None` for something bkfwob does not model (options,
-    /// combos, algos). Fill progress comes from the separate status message when there is one.
-    pub fn order_from(
-        data: &OrderData,
-        status: Option<&ibapi::orders::OrderStatus>,
-        now: Timestamp,
-    ) -> Option<Order> {
-        if data.contract.security_type != SecurityType::Stock {
+    /// The spec of an IB order whose size, as ordered, is `qty`; `None` for something bkfwob
+    /// does not model (options, combos, algos).
+    fn spec_of(contract: &Contract, ib: &ibapi::orders::Order, qty: f64) -> Option<OrderSpec> {
+        if contract.security_type != Some(SecurityType::Stock) {
             return None;
         }
-        let ib = &data.order;
-        let spec = OrderSpec {
-            instrument: instrument(&data.contract),
+        Some(OrderSpec {
+            instrument: instrument(contract),
             side: match ib.action {
                 Action::Buy => Side::Buy,
                 _ => Side::Sell,
             },
-            // A completed order (from `completed_orders`) arrives with IB order id -1, no status
-            // message and, once filled, a total quantity of 0; its progress is in
-            // `filled_quantity`.
-            qty: Qty::Shares(if ib.total_quantity > 0.0 {
-                ib.total_quantity
-            } else {
-                ib.filled_quantity
-            }),
+            qty: Qty::Shares(qty),
             kind: kind(ib)?,
             tif: match ib.tif {
                 TimeInForce::GoodTillCanceled => Tif::Gtc,
@@ -239,18 +229,48 @@ pub mod map {
                 Session::Rth
             },
             tag: None,
-        };
+        })
+    }
+
+    /// The bkfwob view of an open IB order, or `None` for something bkfwob does not model. Fill
+    /// progress comes from the separate status message when there is one.
+    pub fn order_from(
+        data: &OrderData,
+        status: Option<&ibapi::orders::OrderStatus>,
+        now: Timestamp,
+    ) -> Option<Order> {
+        let ib = &data.order;
+        let spec = spec_of(&data.contract, ib, ib.total_quantity)?;
         let (kind_status, filled, avg) = match status {
             Some(s) => (&s.status, s.filled, s.average_fill_price),
             None => (&data.order_state.status, ib.filled_quantity, None),
         };
         Some(Order {
             client_id: client_id(&ib.order_ref, ib.perm_id),
-            broker_id: (data.order_id > 0).then(|| data.order_id.to_string()),
+            broker_id: (ib.order_id > 0).then(|| ib.order_id.to_string()),
             spec,
             status: self::status(kind_status, filled),
             filled_qty: filled,
             avg_fill_price: avg.filter(|p| *p > 0.0),
+            reason: None,
+            updated_at: now,
+        })
+    }
+
+    /// A finished order from `completed_orders`. IB sends its `total_quantity` as the quantity
+    /// left unfilled (0 once filled), so the size ordered is that plus what filled; it carries
+    /// no fill price (the book works one out from the executions).
+    pub fn order_from_completed(done: &CompletedOrder, now: Timestamp) -> Option<Order> {
+        let ib = &done.order;
+        let status = done.status();
+        let spec = spec_of(&done.contract, ib, ib.total_quantity + ib.filled_quantity)?;
+        Some(Order {
+            client_id: client_id(&ib.order_ref, ib.perm_id),
+            broker_id: (ib.order_id > 0).then(|| ib.order_id.to_string()),
+            spec,
+            status: self::status(&status.status, status.filled),
+            filled_qty: status.filled,
+            avg_fill_price: status.average_fill_price.filter(|p| *p > 0.0),
             reason: None,
             updated_at: now,
         })
@@ -366,7 +386,7 @@ pub mod map {
         let e = &data.execution;
         Fill {
             exec_id: e.execution_id.clone(),
-            client_id: client_id(&e.order_reference, e.perm_id),
+            client_id: client_id(&e.order_ref, e.perm_id),
             broker_order_id: Some(e.order_id.to_string()),
             instrument: instrument(&data.contract),
             side: match e.side {
@@ -384,15 +404,26 @@ pub mod map {
 /// Classifies an ibapi error by what it means for an order that may have been sent.
 fn classify(error: ibapi::Error, sent: bool) -> BrokerError {
     use ibapi::Error as E;
-    match error {
+    match &error {
         E::Notice(notice) => BrokerError::Rejected(format!("{} ({})", notice.message, notice.code)),
-        E::InvalidArgument(why) | E::ServerVersion(_, _, why) => BrokerError::Rejected(why),
-        E::ConnectionFailed | E::ConnectionRejected(_) | E::Shutdown if !sent => {
-            BrokerError::Disconnected(error.to_string())
+        E::InvalidArgument(_) | E::Validation(_) | E::ServerVersion { .. } => {
+            BrokerError::Rejected(error.to_string())
         }
-        E::Io(_) | E::ConnectionReset if !sent => BrokerError::Disconnected(error.to_string()),
-        other if sent => BrokerError::Ambiguous(other.to_string()),
-        other => BrokerError::Other(other.to_string()),
+        // Not sent (ibapi says so for its pre-send checks and for `Reconnecting`, a request it
+        // refused while it rebuilds the socket), so the outcome is known: nothing happened.
+        _ if !sent || error.is_unsent() => {
+            if error.is_connection_lost()
+                || matches!(
+                    error,
+                    E::ConnectionFailed | E::ConnectionRejected(_) | E::Shutdown | E::Reconnecting
+                )
+            {
+                BrokerError::Disconnected(error.to_string())
+            } else {
+                BrokerError::Other(error.to_string())
+            }
+        }
+        _ => BrokerError::Ambiguous(error.to_string()),
     }
 }
 
@@ -462,14 +493,18 @@ impl IbkrBroker {
         collect_orders(subscription.timeout_iter(self.timeout))
     }
 
-    fn completed_order_data(
-        &self,
-    ) -> Result<Vec<(OrderData, Option<ibapi::orders::OrderStatus>)>, BrokerError> {
+    fn completed_order_data(&self) -> Result<Vec<CompletedOrder>, BrokerError> {
         let subscription = self
             .client
-            .completed_orders(false)
+            .completed_orders(ApiOnly::No)
             .map_err(|e| classify(e, false))?;
-        collect_orders(subscription.timeout_iter(self.timeout))
+        let mut done = Vec::new();
+        for item in subscription.timeout_iter(self.timeout) {
+            if let SubscriptionItem::Data(order) = item.map_err(|e| classify(e, false))? {
+                done.push(order);
+            }
+        }
+        Ok(done)
     }
 
     /// IB's numeric id for one of our orders, checking it can be changed from this client.
@@ -487,7 +522,7 @@ impl IbkrBroker {
                 self.client.client_id()
             )));
         }
-        Ok(data.order_id)
+        Ok(data.order.order_id)
     }
 
     /// Sends `order` under IB id `order_id` and waits for the first decisive answer.
@@ -570,17 +605,23 @@ where
     let mut statuses: HashMap<i32, ibapi::orders::OrderStatus> = HashMap::new();
     for item in items {
         match item.map_err(|e| classify(e, false))? {
-            SubscriptionItem::Data(Orders::OrderData(d)) => data.push(d),
+            SubscriptionItem::Data(Orders::OpenOrder(d)) => data.push(d),
             SubscriptionItem::Data(Orders::OrderStatus(s)) => {
                 statuses.insert(s.order_id, s);
             }
             SubscriptionItem::Notice(_) => {}
+            // Items were lost (a reconnect mid-listing): a partial list would hide orders.
+            SubscriptionItem::Gap(gap) => {
+                return Err(BrokerError::Disconnected(format!(
+                    "the order list was interrupted ({gap:?}); try again"
+                )));
+            }
         }
     }
     Ok(data
         .into_iter()
         .map(|d| {
-            let s = statuses.remove(&d.order_id);
+            let s = statuses.remove(&d.order.order_id);
             (d, s)
         })
         .collect())
@@ -607,7 +648,7 @@ fn spawn_event_thread(
                     Ok(SubscriptionItem::Data(OrderUpdate::OpenOrder(d))) => {
                         let event = map::order_from(&d, None, now)
                             .map(|order| BrokerEvent::Order { order });
-                        known.insert(d.order_id, d);
+                        known.insert(d.order.order_id, d);
                         event
                     }
                     Ok(SubscriptionItem::Data(OrderUpdate::OrderStatus(s))) => known
@@ -623,13 +664,16 @@ fn spawn_event_thread(
                             fill: map::fill(&e, commission, now),
                         })
                     }
-                    Ok(SubscriptionItem::Data(OrderUpdate::CommissionReport(r))) => {
+                    Ok(SubscriptionItem::Data(OrderUpdate::CommissionAndFeesReport(r))) => {
                         if let Ok(mut c) = commissions.lock() {
-                            c.insert(r.execution_id, r.commission);
+                            c.insert(r.execution_id, r.commission_and_fees);
                         }
                         None
                     }
                     Ok(SubscriptionItem::Data(OrderUpdate::OrderBound(_))) => None,
+                    // Updates were lost (a reconnect, or the reader fell behind): what we knew
+                    // may be stale, which is what `Reconnected` tells the desk.
+                    Ok(SubscriptionItem::Gap(_)) => Some(BrokerEvent::Reconnected),
                     Ok(SubscriptionItem::Notice(n)) => Some(BrokerEvent::Notice {
                         message: format!("{} ({})", n.message, n.code),
                     }),
@@ -680,7 +724,7 @@ impl Broker for IbkrBroker {
         let tags = ["TotalCashValue", "BuyingPower", "NetLiquidation"];
         let subscription = self
             .client
-            .account_summary(&AccountGroup("All".into()), &tags)
+            .account_summary(AccountGroup("All".into()), &tags)
             .map_err(|e| classify(e, false))?;
         let mut account = Account {
             id: self.account.clone(),
@@ -723,7 +767,7 @@ impl Broker for IbkrBroker {
             match item.map_err(|e| classify(e, false))? {
                 SubscriptionItem::Data(PositionUpdate::Position(p)) => {
                     if p.account == self.account
-                        && p.contract.security_type == ibapi::contracts::SecurityType::Stock
+                        && p.contract.security_type == Some(ibapi::contracts::SecurityType::Stock)
                         && p.position != 0.0
                     {
                         out.push(Position {
@@ -733,8 +777,13 @@ impl Broker for IbkrBroker {
                         });
                     }
                 }
-                SubscriptionItem::Data(PositionUpdate::PositionEnd) => break,
+                SubscriptionItem::Data(PositionUpdate::End) => break,
                 SubscriptionItem::Notice(_) => {}
+                SubscriptionItem::Gap(gap) => {
+                    return Err(BrokerError::Disconnected(format!(
+                        "the position list was interrupted ({gap:?}); try again"
+                    )));
+                }
             }
         }
         subscription.cancel();
@@ -761,17 +810,15 @@ impl Broker for IbkrBroker {
         Ok(self
             .completed_order_data()?
             .iter()
-            .find(|(d, _)| matches(d))
-            .and_then(|(d, s)| map::order_from(d, s.as_ref(), now)))
+            .find(|c| map::client_id(&c.order.order_ref, c.order.perm_id) == *id)
+            .and_then(|c| map::order_from_completed(c, now)))
     }
 
     fn fills(&mut self, since: Timestamp) -> Result<Vec<Fill>, BrokerError> {
         let filter = ExecutionFilter {
-            account_code: self.account.clone(),
-            time: since
-                .to_zoned_datetime(jiff::tz::TimeZone::UTC)
-                .strftime("%Y%m%d-%H:%M:%S")
-                .to_string(),
+            account: self.account.clone(),
+            // ibapi sends it in UTC (`yyyymmdd hh:mm:ss UTC`), which TWS accepts.
+            time: time::OffsetDateTime::from_unix_timestamp(since.as_second()).ok(),
             ..ExecutionFilter::default()
         };
         let subscription = self
@@ -783,10 +830,16 @@ impl Broker for IbkrBroker {
         for item in subscription.timeout_iter(self.timeout) {
             match item.map_err(|e| classify(e, false))? {
                 SubscriptionItem::Data(Executions::ExecutionData(e)) => executions.push(e),
-                SubscriptionItem::Data(Executions::CommissionReport(r)) => {
-                    commissions.insert(r.execution_id, r.commission);
+                SubscriptionItem::Data(Executions::CommissionAndFeesReport(r)) => {
+                    commissions.insert(r.execution_id, r.commission_and_fees);
                 }
                 SubscriptionItem::Notice(_) => {}
+                // A partial list of executions would look like fills that never happened.
+                SubscriptionItem::Gap(gap) => {
+                    return Err(BrokerError::Disconnected(format!(
+                        "the execution list was interrupted ({gap:?}); try again"
+                    )));
+                }
             }
         }
         let known = self
@@ -797,7 +850,7 @@ impl Broker for IbkrBroker {
         let now = Self::now();
         Ok(executions
             .iter()
-            .filter(|e| e.contract.security_type == ibapi::contracts::SecurityType::Stock)
+            .filter(|e| e.contract.security_type == Some(ibapi::contracts::SecurityType::Stock))
             .map(|e| {
                 let id = &e.execution.execution_id;
                 let commission = commissions.get(id).or_else(|| known.get(id)).copied();
@@ -817,8 +870,15 @@ impl Broker for IbkrBroker {
             .map_err(|e| classify(e, false))?;
         // IB holds a snapshot open for up to ~11 s before ending it; stop as soon as the parts
         // that matter are in.
-        let ticks = subscription.collect_until(self.timeout, map::quote_complete);
+        let collected = subscription.collect_until(self.timeout, map::quote_complete);
         subscription.cancel();
+        // A rejection (no market data permission, an unknown contract) ends the stream with an
+        // error; whatever arrived before it may still make a quote.
+        let ticks = match collected {
+            Ok(ticks) => ticks,
+            Err(partial) if !partial.rows.is_empty() => partial.rows,
+            Err(partial) => return Err(classify(partial.error, false)),
+        };
         map::quote(instrument, &ticks, Self::now()).ok_or_else(|| {
             BrokerError::Other(format!(
                 "no quote for {instrument} (market data permissions?)"
@@ -840,13 +900,32 @@ impl Broker for IbkrBroker {
         let order_id = self.ib_order_id(id)?;
         let subscription = self
             .client
-            .cancel_order(order_id, "")
+            .cancel_order(order_id)
             .map_err(|e| classify(e, false))?;
         match subscription.next_timeout(self.timeout) {
             Some(Ok(SubscriptionItem::Data(CancelOrder::OrderStatus(_)))) => Ok(()),
-            Some(Ok(SubscriptionItem::Notice(_))) | None => Ok(()), // confirmation arrives as an event
+            // The confirmation arrives as an event, or the next look at open orders shows it.
+            Some(Ok(SubscriptionItem::Notice(_) | SubscriptionItem::Gap(_))) | None => Ok(()),
             Some(Err(e)) => Err(classify(e, true)),
         }
+    }
+
+    fn known_client_ids(&mut self) -> Result<Vec<ClientOrderId>, BrokerError> {
+        // Every API client's working orders, the account's finished ones (IB keeps the day's),
+        // and the last week's executions, which IB keeps that long.
+        let mut ids: Vec<ClientOrderId> = self
+            .open_order_data()?
+            .iter()
+            .map(|(d, _)| map::client_id(&d.order.order_ref, d.order.perm_id))
+            .collect();
+        ids.extend(
+            self.completed_order_data()?
+                .iter()
+                .map(|c| map::client_id(&c.order.order_ref, c.order.perm_id)),
+        );
+        let week = Timestamp::now() - jiff::SignedDuration::from_hours(7 * 24);
+        ids.extend(self.fills(week)?.into_iter().map(|f| f.client_id));
+        Ok(ids)
     }
 
     fn cancel_all(&mut self) -> Result<(), BrokerError> {
@@ -871,7 +950,7 @@ mod tests {
     use bkfwob_core::types::{
         ClientOrderId, Instrument, Mode, OrderKind, OrderSpec, Qty, Session, Side, Tif, Trail,
     };
-    use ibapi::orders::{OrderData, OrderStatusKind};
+    use ibapi::orders::{CompletedOrder, OrderData, OrderStatusKind};
 
     fn spec(kind: OrderKind) -> OrderSpec {
         OrderSpec::new(
@@ -884,10 +963,11 @@ mod tests {
 
     fn round_trip(spec: &OrderSpec) -> OrderSpec {
         let id = ClientOrderId::new("bk-20261005-0001");
+        let mut order = map::order(spec, &id, "DU1234567");
+        order.order_id = 42;
         let data = OrderData {
-            order_id: 42,
             contract: map::contract(&spec.instrument),
-            order: map::order(spec, &id, "DU1234567"),
+            order,
             ..OrderData::default()
         };
         let order = map::order_from(&data, None, jiff::Timestamp::UNIX_EPOCH).unwrap();
@@ -928,7 +1008,7 @@ mod tests {
         });
         s.session = Session::Extended;
         let o = map::order(&s, &ClientOrderId::new("bk-1"), "DU1");
-        assert_eq!(o.order_type, "STP LMT");
+        assert_eq!(o.order_type, Some(ibapi::orders::OrderType::StopLimit));
         assert_eq!(o.aux_price, Some(400.0));
         assert_eq!(o.limit_price, Some(399.5));
         assert!(o.outside_rth);
@@ -987,33 +1067,42 @@ mod tests {
 
     #[test]
     fn a_completed_order_reports_what_it_filled_not_a_zero_quantity() {
-        // As `completed_orders` delivers a filled order: id -1, total 0, no status message.
-        let id = ClientOrderId::new("bk-20261230-0004");
-        let mut order = map::order(
-            &OrderSpec::new(
-                Instrument::stock("SPY"),
-                Side::Buy,
-                Qty::Shares(2.0),
-                OrderKind::Limit { limit: 729.7 },
-            ),
-            &id,
-            "DU1",
-        );
-        order.total_quantity = 0.0;
-        order.filled_quantity = 2.0;
-        let mut data = OrderData {
-            order_id: -1,
-            contract: map::contract(&Instrument::stock("SPY")),
-            order,
-            ..OrderData::default()
+        // As `completed_orders` delivers it: total_quantity is what was left unfilled.
+        let done = |total: f64, filled: f64, status: OrderStatusKind| {
+            let mut order = map::order(
+                &OrderSpec::new(
+                    Instrument::stock("SPY"),
+                    Side::Buy,
+                    Qty::Shares(10.0),
+                    OrderKind::Limit { limit: 729.7 },
+                ),
+                &ClientOrderId::new("bk-20261230-0004"),
+                "DU1",
+            );
+            order.total_quantity = total;
+            order.filled_quantity = filled;
+            let mut c = CompletedOrder {
+                contract: map::contract(&Instrument::stock("SPY")),
+                order,
+                ..CompletedOrder::default()
+            };
+            c.order_state.status = status;
+            map::order_from_completed(&c, jiff::Timestamp::UNIX_EPOCH).unwrap()
         };
-        data.order_state.status = OrderStatusKind::Filled;
-        let o = map::order_from(&data, None, jiff::Timestamp::UNIX_EPOCH).unwrap();
-        assert_eq!(o.client_id, id);
-        assert_eq!(o.spec.qty, Qty::Shares(2.0));
-        assert_eq!(o.filled_qty, 2.0);
-        assert_eq!(o.status, OrderStatus::Filled);
-        assert_eq!(o.broker_id, None, "-1 is IB's placeholder, not an order id");
+        let filled = done(0.0, 10.0, OrderStatusKind::Filled);
+        assert_eq!(filled.client_id.as_str(), "bk-20261230-0004");
+        assert_eq!(filled.spec.qty, Qty::Shares(10.0));
+        assert_eq!(filled.filled_qty, 10.0);
+        assert_eq!(filled.status, OrderStatus::Filled);
+        assert_eq!(
+            filled.broker_id, None,
+            "a completed record has no live order id"
+        );
+        // Cancelled after 6 of 10: ordered 10, filled 6.
+        let part = done(4.0, 6.0, OrderStatusKind::Cancelled);
+        assert_eq!(part.spec.qty, Qty::Shares(10.0));
+        assert_eq!(part.filled_qty, 6.0);
+        assert_eq!(part.status, OrderStatus::Cancelled);
     }
 
     #[test]
