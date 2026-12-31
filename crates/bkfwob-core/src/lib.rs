@@ -7,6 +7,7 @@
 pub mod book;
 pub mod broker;
 pub mod clock;
+pub mod contract;
 pub mod desk;
 pub mod fake;
 pub mod guard;

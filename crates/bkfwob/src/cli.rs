@@ -10,11 +10,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use bkfwob_core::broker::{Broker, BrokerEvent};
-use bkfwob_core::clock::EXCHANGE_TZ;
+use bkfwob_core::clock::{EXCHANGE_TZ, exchange_date};
+use bkfwob_core::contract::{ChainQuery, expiring};
 use bkfwob_core::desk::{Preview, Reconciliation};
 use bkfwob_core::journal::{Entry, Journal};
 use bkfwob_core::tokens::{OrderTokens, is_symbol};
-use bkfwob_core::types::{ClientOrderId, Mode, Order, OrderChange, Side};
+use bkfwob_core::types::{
+    AssetKind, ClientOrderId, Instrument, Mode, Order, OrderChange, Position, Side,
+};
 use clap::{Args, Parser, Subcommand};
 use jiff::civil::{Date, DateTime};
 use jiff::tz::TimeZone;
@@ -31,7 +34,11 @@ Common tokens (any command, any order, case-sensitive):
   mode          paper | live           must match the config: it confirms, never switches
   format        table | csv | md | jsonl
 
-Symbols are upper case (AAPL, BRK.B); every keyword is lower case.
+Symbols are upper case; every keyword is lower case:
+  AAPL, BRK.B            stock
+  AAPL270115C00200000    option: root, YYMMDD, C or P, strike x 1000 (see `chain`)
+  ES.202703              future by contract month, or ES.20270319 by last trading day
+  EUR.USD                currency pair
 
 Examples:
   bkfwob status
@@ -46,8 +53,9 @@ Exit codes: 0 ok, 1 error, 2 usage, 3 refused by a guardrail (nothing sent),
 
 pub const ORDER_AFTER_HELP: &str = "\
 Order tokens (any order):
-  SYMBOL        AAPL, BRK.B
-  QTY           100 (shares) | 0.5 (fractional, where supported) | usd:5000 (cash value)
+  SYMBOL        AAPL | AAPL270115C00200000 (option) | ES.202703 (future) | EUR.USD (forex)
+  QTY           100 (shares, contracts, or base currency) | 0.5 (fractional, where supported)
+                | usd:5000 (cash value; stocks only)
   KIND          mkt (default) | lmt:P | stp:P | stp-lmt:STOP,LIMIT | trail:AMOUNT | trail:PCT%
   TIF           day (default) | gtc | ioc
   SESSION       rth (default) | eth
@@ -58,13 +66,31 @@ Orders default to regular hours even though mdfwob and qtfwob default their data
 hours: outside RTH the book is thin, and that has to be asked for with `eth`. Live orders ask
 for confirmation unless --yes.
 
+Options, futures and forex have their own limits ([limits.option], [limits.future],
+[limits.forex]). Futures are off until their limits are set. An option sale must close a holding
+or be a call covered by shares.
+
 Examples:
   bkfwob buy AAPL 10
+  bkfwob buy AAPL270115C00200000 1 lmt:4.10
+  bkfwob buy EUR.USD 20000 lmt:1.0825 eth
+  bkfwob sell ES.202703 1 lmt:6050 eth
   bkfwob buy AAPL 10 lmt:185.50 gtc
   bkfwob sell MSFT 5 stp:400 gtc tag:stop
   bkfwob sell NVDA 3 trail:2% gtc
   bkfwob buy SPY usd:1000 lmt:600 eth
   bkfwob buy AAPL 10 preview fake";
+
+pub const CHAIN_AFTER_HELP: &str = "\
+Tokens:
+  SYMBOL              a stock or index
+  YYYY-MM-DD          quote this expiry; without one, the expiries are listed
+  strikes:LOW..HIGH   default: the 10 strikes nearest the price
+
+Examples:
+  bkfwob chain AAPL
+  bkfwob chain AAPL 2027-01-15
+  bkfwob chain SPX 2027-01-15 strikes:5800..5850 csv";
 
 pub const ORDERS_AFTER_HELP: &str = "\
 Tokens:
@@ -207,6 +233,11 @@ pub enum Command {
     Fills(Items),
     /// Quote snapshots.
     Quote(Items),
+    /// What a symbol is: exchange, multiplier, tick, hours, last trading day.
+    Contract(Items),
+    /// A stock's or index's options: expiries, or quotes and greeks for one expiry.
+    #[command(after_help = CHAIN_AFTER_HELP)]
+    Chain(Items),
     /// Place a buy order through the guardrails.
     #[command(after_help = ORDER_AFTER_HELP)]
     Buy(Items),
@@ -424,6 +455,8 @@ impl Cli {
             | Command::Orders(_)
             | Command::Fills(_)
             | Command::Quote(_)
+            | Command::Contract(_)
+            | Command::Chain(_)
             | Command::Halt(_) => true,
             Command::Buy(_) | Command::Sell(_) => rest.iter().any(|t| t == "preview"),
             _ => false,
@@ -438,6 +471,8 @@ impl Cli {
             | Command::Orders(i)
             | Command::Fills(i)
             | Command::Quote(i)
+            | Command::Contract(i)
+            | Command::Chain(i)
             | Command::Buy(i)
             | Command::Sell(i)
             | Command::Modify(i)
@@ -474,6 +509,8 @@ impl Cli {
                     Command::Orders(_) => orders(&mut session, rest, format, out),
                     Command::Fills(_) => fills(&mut session, rest, format, out),
                     Command::Quote(_) => quote(&mut session, rest, format, out),
+                    Command::Contract(_) => contract(&mut session, rest, format, out),
+                    Command::Chain(_) => chain(&mut session, rest, format, out),
                     Command::Buy(_) => place(
                         &mut session,
                         Side::Buy,
@@ -549,7 +586,20 @@ fn status(
             let now = Timestamp::now();
             let book = session.desk.book();
             let unresolved = book.unresolved().count();
-            let today = book.notional_today(now);
+            let today = book.notional_today(now, AssetKind::Stock);
+            let others: Vec<_> = [
+                (AssetKind::Option, "sent today option"),
+                (AssetKind::Future, "sent today future"),
+                (AssetKind::Forex, "sent today forex"),
+            ]
+            .map(|(kind, label)| {
+                (
+                    label,
+                    book.notional_today(now, kind),
+                    limits.daily_cap(kind),
+                )
+            })
+            .into();
             let recent = book.submissions_within(now, SignedDuration::from_secs(60));
             pairs.push(("account", session.account.id.clone()));
             pairs.push(("equity", money(session.account.equity)));
@@ -562,6 +612,16 @@ fn status(
                 "sent today",
                 format!("{} of {}", money(today), money(limits.max_daily_notional)),
             ));
+            for (label, sent, cap) in others {
+                pairs.push((
+                    label,
+                    if cap > 0.0 {
+                        format!("{} of {}", money(sent), money(cap))
+                    } else {
+                        "off".into()
+                    },
+                ));
+            }
             pairs.push((
                 "last minute",
                 format!("{recent} of {} orders", limits.orders_per_minute),
@@ -579,6 +639,25 @@ fn status(
     output::record(pairs, json).print(format, out)
 }
 
+/// The names positions and orders go by: a future given by month becomes its exact contract.
+fn exact(session: &mut Session, symbols: Vec<String>) -> Result<Vec<String>> {
+    symbols
+        .iter()
+        .map(|s| session.desk.exact_symbol(s))
+        .collect()
+}
+
+/// A note per held contract that stops trading within two days. IB closes or exercises what is
+/// left at expiry, which can be a far larger position than the contract.
+pub(crate) fn expiry_warnings(positions: &[Position]) -> Vec<String> {
+    expiring(positions, exchange_date(Timestamp::now()), 2)
+        .into_iter()
+        .map(|(symbol, day)| {
+            format!("{symbol} stops trading on {day}; close it before then unless you mean to hold it through expiry")
+        })
+        .collect()
+}
+
 fn positions(
     session: &mut Session,
     rest: &[String],
@@ -589,12 +668,16 @@ fn positions(
     if range != (None, None) {
         bail!("positions are a snapshot; a time range does not apply");
     }
+    let symbols = exact(session, symbols)?;
     let list: Vec<_> = session
         .desk
         .positions()?
         .into_iter()
         .filter(|p| wanted(&symbols, &p.instrument.symbol))
         .collect();
+    for warning in expiry_warnings(&list) {
+        eprintln!("note: {warning}");
+    }
     output::positions(&list).print(format, out)
 }
 
@@ -613,6 +696,7 @@ fn orders(
         }
     }
     let (symbols, range) = symbols_and_range(&others, "orders")?;
+    let symbols = exact(session, symbols)?;
     let which = which.unwrap_or_else(|| "open".into());
     let mut list: Vec<Order> = if which == "open" {
         session.desk.open_orders()?
@@ -646,6 +730,7 @@ fn fills(
     out: &mut impl Write,
 ) -> Result<()> {
     let (symbols, range) = symbols_and_range(rest, "fills")?;
+    let symbols = exact(session, symbols)?;
     let since = range.0.unwrap_or_else(today_start);
     let list: Vec<_> = session
         .desk
@@ -670,13 +755,68 @@ fn quote(
     }
     let mut list = Vec::new();
     for symbol in symbols {
-        list.push(
-            session
-                .desk
-                .quote(&bkfwob_core::types::Instrument::stock(symbol))?,
-        );
+        let instrument = Instrument::parse(&symbol).map_err(anyhow::Error::msg)?;
+        list.push(session.desk.quote(&instrument)?);
     }
     output::quotes(&list).print(format, out)
+}
+
+fn contract(
+    session: &mut Session,
+    rest: &[String],
+    format: Format,
+    out: &mut impl Write,
+) -> Result<()> {
+    let [symbol] = rest else {
+        bail!("contract takes one SYMBOL");
+    };
+    let instrument = Instrument::parse(symbol).map_err(anyhow::Error::msg)?;
+    output::contract(&session.desk.contract(&instrument)?).print(format, out)
+}
+
+fn chain_query(rest: &[String]) -> Result<ChainQuery> {
+    let mut underlying = None;
+    let mut expiry = None;
+    let mut strikes = None;
+    for token in rest {
+        if let Some(range) = token.strip_prefix("strikes:") {
+            let parsed = range
+                .split_once("..")
+                .and_then(|(a, b)| Some((a.parse::<f64>().ok()?, b.parse::<f64>().ok()?)))
+                .filter(|(a, b)| a <= b);
+            let Some(range) = parsed else {
+                bail!("`{token}` is not a strike range; use strikes:180..220");
+            };
+            set(&mut strikes, range, "strike range")?;
+        } else if let Ok(date) = token.parse::<Date>() {
+            set(&mut expiry, date, "expiry")?;
+        } else if Instrument::parse(token).is_ok_and(|i| i.kind == AssetKind::Stock) {
+            set(&mut underlying, token.clone(), "underlying")?;
+        } else {
+            bail!("`{token}` is not a token chain understands; see `bkfwob chain --help`");
+        }
+    }
+    let Some(underlying) = underlying else {
+        bail!("chain takes the SYMBOL of a stock or index");
+    };
+    if strikes.is_some() && expiry.is_none() {
+        bail!("a strike range needs an expiry, like 2027-01-15");
+    }
+    Ok(ChainQuery {
+        underlying,
+        expiry,
+        strikes,
+    })
+}
+
+fn chain(
+    session: &mut Session,
+    rest: &[String],
+    format: Format,
+    out: &mut impl Write,
+) -> Result<()> {
+    let chain = session.desk.option_chain(&chain_query(rest)?)?;
+    output::chain(&chain).print(format, out)
 }
 
 fn preview_rows(p: &Preview) -> Rows {
@@ -689,7 +829,14 @@ fn preview_rows(p: &Preview) -> Rows {
         (Some(a), None) => {
             pairs.push(("verdict", "ok".into()));
             pairs.push(("reference price", num(a.reference_price)));
-            pairs.push(("est. shares", num((a.est_shares * 1e4).round() / 1e4)));
+            pairs.push((
+                match p.spec.instrument.kind {
+                    AssetKind::Stock => "est. shares",
+                    AssetKind::Forex => "quantity",
+                    _ => "contracts",
+                },
+                num((a.est_shares * 1e4).round() / 1e4),
+            ));
             pairs.push(("est. notional", money(a.est_notional)));
         }
         (None, None) => {}
@@ -776,6 +923,7 @@ fn cancel(
         if let Some(bad) = symbols.iter().find(|s| !is_symbol(s)) {
             bail!("`cancel all` takes SYMBOLs after it, not `{bad}`");
         }
+        let symbols = exact(session, symbols)?;
         if symbols.is_empty() {
             session.desk.cancel_all()?;
         } else {
@@ -826,6 +974,8 @@ fn flatten(
             .collect();
     } else if symbols.is_empty() {
         bail!("flatten takes `all` or SYMBOLs");
+    } else {
+        symbols = exact(session, symbols)?;
     }
     if symbols.is_empty() {
         writeln!(out, "no positions")?;
@@ -906,6 +1056,14 @@ fn reconcile_rows(r: &Reconciliation) -> Rows {
                     })
                     .collect::<Vec<_>>()
                     .join("; ")
+            },
+        ),
+        (
+            "expired",
+            if r.expired.is_empty() {
+                "-".into()
+            } else {
+                r.expired.join(" ")
             },
         ),
         (
@@ -1073,6 +1231,7 @@ mod tests {
         for text in [
             CLI_AFTER_HELP,
             ORDER_AFTER_HELP,
+            CHAIN_AFTER_HELP,
             ORDERS_AFTER_HELP,
             FILLS_AFTER_HELP,
             MODIFY_AFTER_HELP,
@@ -1090,6 +1249,12 @@ mod tests {
                 let cli = Cli::try_parse_from(line.split_whitespace())
                     .unwrap_or_else(|e| panic!("`{line}` does not parse: {e}"));
                 let items = match &cli.command {
+                    Command::Chain(i) => {
+                        chain_query(&common(&i.items).unwrap().rest)
+                            .unwrap_or_else(|e| panic!("`{line}`: {e}"));
+                        checked += 1;
+                        continue;
+                    }
                     Command::Buy(i) | Command::Sell(i) => {
                         let common = common(&i.items).unwrap();
                         let (tokens, leftover) = OrderTokens::parse(&common.rest)

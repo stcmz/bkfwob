@@ -27,6 +27,8 @@ timeout_secs = 10        # wait this long for IB's answer before an order's fate
 [fake]
 cash = 100000.0          # starting cash of a new fake account
 
+# These are the limits on stocks. Options, futures and forex have their own three caps and collar
+# below; the other keys apply to every kind.
 [limits]
 max_order_notional = 5000.0   # largest single order, account currency
 max_daily_notional = 25000.0  # total sent per exchange date, each order at its largest size
@@ -37,8 +39,37 @@ collar_pct = 5.0          # refuse a limit more than 5% through the market (a st
                           # its stop); 0 disables
 quote_max_age_secs = 60   # market orders need a quote at most this old
 allow_short = false       # a sell may not exceed the position (counting working sells)
-symbols = []              # non-empty: only these may be traded
-deny = []                 # never these
+symbols = []              # non-empty: only these may be traded. A stock covers its options, and a
+                          # future's root (`ES`) every month
+deny = []                 # never these, by the same rule
+
+# An order's value is price x quantity x multiplier, in the account's currency. A cap of 0 turns
+# the kind off; positions already held can still be closed.
+[limits.option]
+max_order_notional = 1000.0   # premium: 2 contracts at 4.10 are 820
+max_daily_notional = 5000.0
+max_position_value = 2000.0
+max_contracts = 10.0          # per order
+collar_pct = 20.0             # around the middle of bid and ask, at least 0.05; 0 disables
+allow_market = false          # option spreads are wide, so limits only
+allow_naked_options = false   # sell only to close, or calls covered by shares. If true, a naked
+                              # sale is valued at its strike
+allow_last_day = false        # open positions on the last trading day
+
+# Off until all three caps are set. One ES is worth 50 x its price, so it needs about 350000.
+[limits.future]
+max_order_notional = 0.0
+max_daily_notional = 0.0
+max_position_value = 0.0
+max_contracts = 1.0           # per order
+collar_pct = 2.0
+allow_last_day = false        # [limits] allow_short decides whether futures may be sold short
+
+[limits.forex]
+max_order_notional = 30000.0  # IB sends pairs under about 25000 as odd lots, at wider prices
+max_daily_notional = 100000.0
+max_position_value = 50000.0
+collar_pct = 1.0
 
 [mcp]
 allow_live = false        # `bkfwob mcp` refuses to start against a live account unless true

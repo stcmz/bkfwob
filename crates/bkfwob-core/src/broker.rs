@@ -5,10 +5,11 @@ use std::time::Duration;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::contract::{ChainQuery, ContractTerms, OptionChain};
 use crate::refusal::{Refusal, RefusalCode};
 use crate::types::{
-    Account, ClientOrderId, Fill, Instrument, Order, OrderKind, OrderRequest, OrderSpec, Position,
-    Qty, Quote, Session, Tif, Trail,
+    Account, AssetKind, ClientOrderId, Fill, Instrument, Order, OrderKind, OrderRequest, OrderSpec,
+    Position, Qty, Quote, Session, Tif, Trail,
 };
 
 /// Why a broker call failed — classified by what it means for the order, because that decides
@@ -97,8 +98,9 @@ impl Capabilities {
 
     /// Whether this broker can take `spec` as written, and whether `spec` is well formed at all:
     /// positive finite quantities, prices on the tick grid. A price off the grid is refused rather
-    /// than rounded — rounding a limit is changing the order.
-    pub fn check(&self, spec: &OrderSpec) -> Result<(), Refusal> {
+    /// than rounded — rounding a limit is changing the order. `terms` give the grid of anything
+    /// that is not a US stock.
+    pub fn check(&self, spec: &OrderSpec, terms: Option<&ContractTerms>) -> Result<(), Refusal> {
         let unsupported = |what: String| Err(Refusal::new(RefusalCode::Unsupported, what));
         let kind_ok = match spec.kind {
             OrderKind::Market => self.market,
@@ -122,7 +124,10 @@ impl Capabilities {
             if !self.extended_hours {
                 return unsupported("extended-hours orders".into());
             }
-            if spec.kind == OrderKind::Market && !self.market_outside_rth {
+            // Futures and forex trade around the clock; the rule is about stocks and options.
+            let round_the_clock =
+                matches!(spec.instrument.kind, AssetKind::Future | AssetKind::Forex);
+            if spec.kind == OrderKind::Market && !self.market_outside_rth && !round_the_clock {
                 return unsupported(
                     "market orders outside regular hours; use a limit (`lmt:P eth`)".into(),
                 );
@@ -132,12 +137,24 @@ impl Capabilities {
             Qty::Notional(_) if !self.notional => {
                 return unsupported("notional (`usd:`) quantities".into());
             }
+            Qty::Notional(_) if spec.instrument.kind != AssetKind::Stock => {
+                return unsupported(format!(
+                    "notional (`usd:`) quantities of a {}",
+                    spec.instrument.kind
+                ));
+            }
+            Qty::Shares(q)
+                if q.fract() != 0.0
+                    && matches!(spec.instrument.kind, AssetKind::Option | AssetKind::Future) =>
+            {
+                return unsupported(format!("fractional contracts ({q})"));
+            }
             Qty::Shares(q) if !self.fractional && q.fract() != 0.0 => {
                 return unsupported(format!("fractional shares ({q})"));
             }
             _ => {}
         }
-        validate(spec)
+        validate(spec, terms)
     }
 }
 
@@ -151,12 +168,16 @@ pub fn tick_size(price: f64) -> f64 {
 }
 
 pub fn on_tick(price: f64) -> bool {
-    let steps = price / tick_size(price);
+    on_grid(price, tick_size(price))
+}
+
+fn on_grid(price: f64, step: f64) -> bool {
+    let steps = price / step;
     (steps - steps.round()).abs() < 1e-6
 }
 
 /// Broker-independent sanity: what no broker should ever be sent.
-pub fn validate(spec: &OrderSpec) -> Result<(), Refusal> {
+pub fn validate(spec: &OrderSpec, terms: Option<&ContractTerms>) -> Result<(), Refusal> {
     let qty = spec.qty.value();
     if !(qty.is_finite() && qty > 0.0) {
         return invalid(format!("quantity must be positive, got {qty}"));
@@ -185,13 +206,17 @@ pub fn validate(spec: &OrderSpec) -> Result<(), Refusal> {
         if !(price.is_finite() && price > 0.0) {
             return invalid(format!("{what} price must be positive, got {price}"));
         }
-        if !on_tick(price) {
+        let step = match spec.instrument.kind {
+            AssetKind::Stock => Some(tick_size(price)),
+            // Unknown is left to the broker, which rejects a price off its grid.
+            _ => terms.and_then(|t| t.tick_at(price)),
+        };
+        if let Some(step) = step
+            && !on_grid(price, step)
+        {
             return Err(Refusal::new(
                 RefusalCode::NotOnTick,
-                format!(
-                    "{what} price {price} is not a multiple of the {} tick",
-                    tick_size(price)
-                ),
+                format!("{what} price {price} is not a multiple of the {step} tick"),
             ));
         }
     }
@@ -217,6 +242,15 @@ pub trait Broker: Send {
     fn find_order(&mut self, id: &ClientOrderId) -> Result<Option<Order>, BrokerError>;
     fn fills(&mut self, since: Timestamp) -> Result<Vec<Fill>, BrokerError>;
     fn quote(&mut self, instrument: &Instrument) -> Result<Quote, BrokerError>;
+    /// The exact contract `instrument` names, and its terms. An unknown or ambiguous name is
+    /// [`BrokerError::Rejected`], naming the candidates. The default suits a broker of stocks.
+    fn contract(&mut self, instrument: &Instrument) -> Result<ContractTerms, BrokerError> {
+        Ok(ContractTerms::plain(instrument.clone()))
+    }
+    /// The options on a stock or index.
+    fn option_chain(&mut self, _query: &ChainQuery) -> Result<OptionChain, BrokerError> {
+        Err(BrokerError::Unsupported("option chains".into()))
+    }
     fn place(&mut self, request: &OrderRequest) -> Result<Order, BrokerError>;
     /// Replace a working order's terms with `spec` (the whole new spec, not a delta).
     fn modify(&mut self, id: &ClientOrderId, spec: &OrderSpec) -> Result<Order, BrokerError>;
@@ -266,6 +300,12 @@ impl<B: Broker + ?Sized> Broker for Box<B> {
     fn quote(&mut self, instrument: &Instrument) -> Result<Quote, BrokerError> {
         (**self).quote(instrument)
     }
+    fn contract(&mut self, instrument: &Instrument) -> Result<ContractTerms, BrokerError> {
+        (**self).contract(instrument)
+    }
+    fn option_chain(&mut self, query: &ChainQuery) -> Result<OptionChain, BrokerError> {
+        (**self).option_chain(query)
+    }
     fn place(&mut self, request: &OrderRequest) -> Result<Order, BrokerError> {
         (**self).place(request)
     }
@@ -295,6 +335,10 @@ mod tests {
         OrderSpec::new(Instrument::stock("AAPL"), Side::Buy, qty, kind)
     }
 
+    fn check(caps: &Capabilities, spec: OrderSpec) -> Result<(), Refusal> {
+        caps.check(&spec, None)
+    }
+
     fn code(r: Result<(), Refusal>) -> Option<RefusalCode> {
         r.err().map(|r| r.code)
     }
@@ -313,24 +357,33 @@ mod tests {
     fn malformed_orders_are_refused_whatever_the_broker() {
         let caps = Capabilities::all();
         assert_eq!(
-            code(caps.check(&spec(Qty::Shares(0.0), OrderKind::Market))),
+            code(check(&caps, spec(Qty::Shares(0.0), OrderKind::Market))),
             Some(RefusalCode::Invalid)
         );
         assert_eq!(
-            code(caps.check(&spec(Qty::Shares(1.0), OrderKind::Limit { limit: 185.505 }))),
+            code(check(
+                &caps,
+                spec(Qty::Shares(1.0), OrderKind::Limit { limit: 185.505 })
+            )),
             Some(RefusalCode::NotOnTick)
         );
         assert_eq!(
-            code(caps.check(&spec(
-                Qty::Shares(1.0),
-                OrderKind::Trailing {
-                    trail: Trail::Amount(f64::NAN)
-                }
-            ))),
+            code(check(
+                &caps,
+                spec(
+                    Qty::Shares(1.0),
+                    OrderKind::Trailing {
+                        trail: Trail::Amount(f64::NAN)
+                    }
+                )
+            )),
             Some(RefusalCode::Invalid)
         );
         assert_eq!(
-            code(caps.check(&spec(Qty::Shares(1.0), OrderKind::Limit { limit: 185.5 }))),
+            code(check(
+                &caps,
+                spec(Qty::Shares(1.0), OrderKind::Limit { limit: 185.5 })
+            )),
             None
         );
     }
@@ -342,7 +395,7 @@ mod tests {
         caps.fractional = false;
         caps.trailing_percent = false;
         caps.tifs = vec![Tif::Day];
-        let refused = |s: OrderSpec| code(caps.check(&s)) == Some(RefusalCode::Unsupported);
+        let refused = |s: OrderSpec| code(caps.check(&s, None)) == Some(RefusalCode::Unsupported);
         assert!(refused(spec(Qty::Notional(100.0), OrderKind::Market)));
         assert!(refused(spec(Qty::Shares(0.5), OrderKind::Market)));
         assert!(refused(spec(

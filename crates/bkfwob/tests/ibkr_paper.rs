@@ -184,3 +184,38 @@ fn a_market_order_is_refused_when_the_quote_is_stale_or_missing() {
     assert!(verdict.get("assessment").is_some() || verdict.get("refusal").is_some());
     assert!(!ib.ok(&["orders", "all", "jsonl"]).contains("bk-"));
 }
+
+#[test]
+#[ignore = "needs an IB paper gateway; see the module docs"]
+fn contracts_of_every_kind_are_found_and_a_pair_can_rest() {
+    if !enabled() {
+        return;
+    }
+    let ib = Paper::new();
+    let next_year = jiff::Timestamp::now()
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .date()
+        .year()
+        + 1;
+    let es = json(&ib.ok(&["contract", &format!("ES.{next_year}03"), "jsonl"]));
+    assert_eq!(es["instrument"]["multiplier"], 50.0);
+    assert_eq!(es["ticks"][0]["step"], 0.25);
+    let exact = es["instrument"]["symbol"].as_str().unwrap();
+    let again = json(&ib.ok(&["contract", exact, "jsonl"]));
+    assert_eq!(again["instrument"], es["instrument"]);
+    // Filed under another symbol at IB, and quoted in cents.
+    let small = json(&ib.ok(&["contract", &format!("SIL.{next_year}03"), "jsonl"]));
+    assert_eq!(small["instrument"]["multiplier"], 1000.0);
+    let corn = json(&ib.ok(&["contract", &format!("ZC.{next_year}03"), "jsonl"]));
+    assert_eq!(corn["instrument"]["multiplier"], 50.0);
+
+    let expiries = ib.ok(&["chain", "AAPL", "jsonl"]);
+    assert!(expiries.lines().count() > 5, "{expiries}");
+
+    let placed = json(&ib.ok(&["buy", "EUR.USD", "20000", "lmt:0.5", "gtc", "jsonl"]));
+    let id = placed["client_id"].as_str().unwrap().to_string();
+    let open = ib.ok(&["orders", "EUR.USD", "jsonl"]);
+    ib.ok(&["cancel", &id]);
+    assert!(open.contains(&id), "{open}");
+    assert!(!ib.ok(&["orders"]).contains(&id));
+}

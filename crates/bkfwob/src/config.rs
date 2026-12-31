@@ -229,8 +229,13 @@ mod tests {
         let value = toml::Value::try_from(&config).unwrap();
         let mut keys = Vec::new();
         for (section, table) in value.as_table().unwrap() {
-            for key in table.as_table().unwrap().keys() {
-                keys.push(format!("{section}.{key}"));
+            for (key, value) in table.as_table().unwrap() {
+                match value.as_table() {
+                    Some(inner) => {
+                        keys.extend(inner.keys().map(|k| format!("{section}.{key}.{k}")));
+                    }
+                    None => keys.push(format!("{section}.{key}")),
+                }
             }
         }
         keys

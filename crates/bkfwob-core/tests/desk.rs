@@ -12,7 +12,7 @@ use bkfwob_core::refusal::RefusalCode;
 use bkfwob_core::state::StateDir;
 use bkfwob_core::status::OrderStatus;
 use bkfwob_core::types::{
-    ClientOrderId, Instrument, Mode, OrderChange, OrderKind, OrderSpec, Qty, Side,
+    AssetKind, ClientOrderId, Instrument, Mode, OrderChange, OrderKind, OrderSpec, Qty, Side,
 };
 use tempfile::TempDir;
 
@@ -70,7 +70,12 @@ fn a_placed_order_is_journaled_then_tracked() {
     assert_eq!(placed.status, OrderStatus::Submitted);
     assert_eq!(placed.client_id.as_str(), "bk-20261005-0001");
     assert_eq!(status(&r.desk, &placed.client_id), OrderStatus::Submitted);
-    assert_eq!(r.desk.book().notional_today(r.clock.now_ts()), 990.0);
+    assert_eq!(
+        r.desk
+            .book()
+            .notional_today(r.clock.now_ts(), AssetKind::Stock),
+        990.0
+    );
 }
 
 /// The reply to a place is lost, but the broker did take the order. The write-ahead intent is
@@ -112,7 +117,12 @@ fn a_lost_request_becomes_not_placed_after_the_grace_window() {
     let late = r.desk.reconcile().unwrap();
     assert_eq!(late.not_placed, std::slice::from_ref(&id));
     assert_eq!(status(&r.desk, &id), OrderStatus::NotPlaced);
-    assert_eq!(r.desk.book().notional_today(r.clock.now_ts()), 0.0);
+    assert_eq!(
+        r.desk
+            .book()
+            .notional_today(r.clock.now_ts(), AssetKind::Stock),
+        0.0
+    );
 }
 
 /// A crash between journaling the intent and hearing back: the restarted process must know an
@@ -143,7 +153,12 @@ fn a_rejection_is_final_and_costs_no_budget() {
     ));
     let id = ClientOrderId::new("bk-20261005-0001");
     assert_eq!(status(&r.desk, &id), OrderStatus::Rejected);
-    assert_eq!(r.desk.book().notional_today(r.clock.now_ts()), 0.0);
+    assert_eq!(
+        r.desk
+            .book()
+            .notional_today(r.clock.now_ts(), AssetKind::Stock),
+        0.0
+    );
     assert!(r.desk.book().unresolved().next().is_none());
 }
 

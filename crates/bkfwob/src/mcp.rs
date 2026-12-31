@@ -24,11 +24,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use bkfwob_core::desk::refusal_of;
-use bkfwob_core::tokens::is_symbol;
+use bkfwob_core::contract::ChainQuery;
+use bkfwob_core::desk::{Desk, refusal_of};
 use bkfwob_core::types::{
-    ClientOrderId, Instrument, Mode, OrderChange, OrderKind, OrderSpec, Qty, Session as Hours,
-    Side, Tif, Trail,
+    AssetKind, ClientOrderId, Instrument, Mode, OrderChange, OrderKind, OrderSpec, Qty,
+    Session as Hours, Side, Tif, Trail,
 };
 use jiff::Timestamp;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -58,6 +58,12 @@ const INSTRUCTIONS: &str = "\
 A brokerage account behind guardrails. Start with `bkfwob_status`: it says which broker and mode \
 (paper or live) this server is fixed to, whether trading is halted, and how much of today's \
 limits are used. `bkfwob_limits` lists the limits themselves.
+
+Symbols: `AAPL` is a stock; `AAPL270115C00200000` an option (root, YYMMDD, C or P, strike x 1000); \
+`ES.202703` a future by contract month, answered as `ES.20270319` by its last trading day; \
+`EUR.USD` a currency pair. `bkfwob_contract` gives a symbol's multiplier, tick and hours, and \
+`bkfwob_option_chain` finds options. Each kind has its own limits; a kind whose limits are 0 is \
+off. An order's value is price x quantity x multiplier.
 
 To trade: call `bkfwob_preview_order` with the order. It runs every guardrail and, if the order \
 passes, returns a token. Call `bkfwob_place_order` with that token within 60 seconds to send \
@@ -109,8 +115,26 @@ pub(crate) struct FillsParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct QuoteParams {
-    /// Symbols to quote, e.g. `["AAPL", "SPY"]`.
+    /// Symbols to quote, e.g. `["AAPL", "EUR.USD", "ES.202703"]`.
     pub symbols: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct ContractParams {
+    /// Any symbol, e.g. `ES.202703`, `AAPL270115C00200000`, `EUR.USD`, `AAPL`.
+    pub symbol: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct ChainParams {
+    /// The stock or index the options are on, e.g. `AAPL`, `SPX`.
+    pub underlying: String,
+    /// Expiry to quote, as `2027-01-15`. Omit to list the expiries only.
+    pub expiry: Option<String>,
+    /// Lowest strike; give both or neither. Default: the 10 strikes nearest the price.
+    pub min_strike: Option<f64>,
+    /// Highest strike.
+    pub max_strike: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
@@ -141,11 +165,11 @@ pub(crate) enum TifParam {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub(crate) struct OrderParams {
     pub side: SideParam,
-    /// Upper case, e.g. `AAPL`, `BRK.B`.
+    /// `AAPL`, `AAPL270115C00200000` (option), `ES.202703` (future) or `EUR.USD` (forex).
     pub symbol: String,
-    /// Number of shares. Give exactly one of `shares` and `notional`.
+    /// Number of shares, contracts, or units of a pair's base currency. Give exactly one of `shares` and `notional`.
     pub shares: Option<f64>,
-    /// Cash value to trade instead of a share count, where the broker supports it.
+    /// Cash value to trade instead of a share count, where the broker supports it. Stocks only.
     pub notional: Option<f64>,
     /// Default `market`.
     pub order_type: Option<OrderType>,
@@ -159,7 +183,8 @@ pub(crate) struct OrderParams {
     pub trail_percent: Option<f64>,
     /// Time in force; default `day`.
     pub tif: Option<TifParam>,
-    /// Allow execution outside regular trading hours. Default false. Not for market orders.
+    /// Allow execution outside regular trading hours. Default false. Not for market orders in
+    /// stocks and options; futures and forex trade around the clock and usually want it.
     pub extended_hours: Option<bool>,
     /// A label kept with the order, e.g. `stop`.
     pub tag: Option<String>,
@@ -171,12 +196,7 @@ fn need(v: Option<f64>, what: &str) -> Result<f64, String> {
 
 impl OrderParams {
     pub(crate) fn to_spec(&self) -> Result<OrderSpec, String> {
-        if !is_symbol(&self.symbol) {
-            return Err(format!(
-                "`{}` is not a symbol; symbols are upper case like AAPL",
-                self.symbol
-            ));
-        }
+        let instrument = Instrument::parse(&self.symbol)?;
         let qty = match (self.shares, self.notional) {
             (Some(s), None) => Qty::Shares(s),
             (None, Some(n)) => Qty::Notional(n),
@@ -205,7 +225,7 @@ impl OrderParams {
             },
         };
         Ok(OrderSpec {
-            instrument: Instrument::stock(self.symbol.clone()),
+            instrument,
             side: match self.side {
                 SideParam::Buy => Side::Buy,
                 SideParam::Sell => Side::Sell,
@@ -237,7 +257,7 @@ pub(crate) struct TokenParams {
 pub(crate) struct ModifyParams {
     /// The order's client id, e.g. `bk-20261005-0007`.
     pub order_id: String,
-    /// New total share count.
+    /// New total number of shares or contracts.
     pub shares: Option<f64>,
     /// New limit price (limit and stop-limit orders).
     pub limit_price: Option<f64>,
@@ -389,6 +409,11 @@ where
     }
 }
 
+/// The names positions and orders go by: a future given by month becomes its exact contract.
+fn exact(desk: &mut Desk<crate::session::AnyBroker>, symbols: &[String]) -> Result<Vec<String>> {
+    symbols.iter().map(|s| desk.exact_symbol(s)).collect()
+}
+
 fn symbol_filter(symbols: &[String], symbol: &str) -> bool {
     symbols.is_empty() || symbols.iter().any(|s| s == symbol)
 }
@@ -433,6 +458,14 @@ impl McpServer {
             let working = desk.open_orders()?.len();
             let book = desk.book();
             let limits = desk.limits().clone();
+            let other_kinds = [AssetKind::Option, AssetKind::Future, AssetKind::Forex].map(|kind| {
+                json!({
+                    "kind": kind,
+                    "enabled": limits.daily_cap(kind) > 0.0,
+                    "sent_today": book.notional_today(now, kind),
+                    "max_daily_notional": limits.daily_cap(kind),
+                })
+            });
             Ok(json!({
                 "broker": target.kind.to_string(),
                 "mode": target.mode,
@@ -441,8 +474,9 @@ impl McpServer {
                 "halted": desk.halted().map(|h| json!({"reason": h.reason, "since": h.at})),
                 "working_orders": working,
                 "unknown_fate_orders": book.unresolved().count(),
-                "sent_today": book.notional_today(now),
+                "sent_today": book.notional_today(now, AssetKind::Stock),
                 "max_daily_notional": limits.max_daily_notional,
+                "other_kinds": other_kinds,
                 "orders_last_minute": book.submissions_within(now, jiff::SignedDuration::from_secs(60)),
                 "orders_per_minute": limits.orders_per_minute,
             }))
@@ -467,20 +501,25 @@ impl McpServer {
             .await
     }
 
-    #[tool(description = "Current positions: symbol, signed quantity, average cost.")]
+    #[tool(
+        description = "Current positions: symbol, signed quantity, average cost per unit of price. \
+                       `warnings` names contracts about to expire."
+    )]
     async fn bkfwob_positions(
         &self,
         Parameters(p): Parameters<Symbols>,
     ) -> Result<CallToolResult, String> {
         blocking(self.with(move |inner, _| {
+            let symbols = exact(&mut inner.session.desk, &p.symbols)?;
             let list: Vec<_> = inner
                 .session
                 .desk
                 .positions()?
                 .into_iter()
-                .filter(|x| symbol_filter(&p.symbols, &x.instrument.symbol))
+                .filter(|x| symbol_filter(&symbols, &x.instrument.symbol))
                 .collect();
-            Ok(json!({ "positions": list }))
+            let warnings = crate::cli::expiry_warnings(&list);
+            Ok(json!({ "positions": list, "warnings": warnings }))
         }))
         .await
     }
@@ -495,6 +534,7 @@ impl McpServer {
     ) -> Result<CallToolResult, String> {
         blocking(self.with(move |inner, _| {
             let desk = &mut inner.session.desk;
+            let symbols = exact(desk, &p.symbols)?;
             let which = p.which.unwrap_or(Which::Open);
             let mut list = match which {
                 Which::Open => desk.open_orders()?,
@@ -516,7 +556,7 @@ impl McpServer {
                     ours
                 }
             };
-            list.retain(|o| symbol_filter(&p.symbols, &o.spec.instrument.symbol));
+            list.retain(|o| symbol_filter(&symbols, &o.spec.instrument.symbol));
             list.sort_by_key(|o| o.updated_at);
             Ok(json!({ "orders": list }))
         }))
@@ -535,12 +575,13 @@ impl McpServer {
                     .with_context(|| format!("`since` must be an RFC3339 instant, got `{s}`"))?,
                 None => crate::cli::today_start(),
             };
+            let symbols = exact(&mut inner.session.desk, &p.symbols)?;
             let list: Vec<_> = inner
                 .session
                 .desk
                 .fills(since)?
                 .into_iter()
-                .filter(|f| symbol_filter(&p.symbols, &f.instrument.symbol))
+                .filter(|f| symbol_filter(&symbols, &f.instrument.symbol))
                 .collect();
             Ok(json!({ "fills": list }))
         }))
@@ -561,17 +602,62 @@ impl McpServer {
             }
             let mut quotes = Vec::new();
             for symbol in &p.symbols {
-                if !is_symbol(symbol) {
-                    bail!("`{symbol}` is not a symbol; symbols are upper case like AAPL");
-                }
-                quotes.push(
-                    inner
-                        .session
-                        .desk
-                        .quote(&Instrument::stock(symbol.clone()))?,
-                );
+                let instrument = Instrument::parse(symbol).map_err(anyhow::Error::msg)?;
+                quotes.push(inner.session.desk.quote(&instrument)?);
             }
             Ok(json!({ "quotes": quotes }))
+        }))
+        .await
+    }
+
+    #[tool(
+        description = "What a symbol is: exact name, exchange, currency, multiplier, price ticks, \
+                       last trading day, and its trading and regular hours for the coming days."
+    )]
+    async fn bkfwob_contract(
+        &self,
+        Parameters(p): Parameters<ContractParams>,
+    ) -> Result<CallToolResult, String> {
+        blocking(self.with(move |inner, _| {
+            let instrument = Instrument::parse(&p.symbol).map_err(anyhow::Error::msg)?;
+            Ok(serde_json::to_value(
+                inner.session.desk.contract(&instrument)?,
+            )?)
+        }))
+        .await
+    }
+
+    #[tool(
+        description = "Options on a stock or index. Without `expiry`, lists the expiries; with one, \
+                       quotes its calls and puts with implied volatility and greeks."
+    )]
+    async fn bkfwob_option_chain(
+        &self,
+        Parameters(p): Parameters<ChainParams>,
+    ) -> Result<CallToolResult, String> {
+        blocking(self.with(move |inner, _| {
+            let expiry =
+                match &p.expiry {
+                    Some(day) => Some(day.parse().with_context(|| {
+                        format!("`expiry` must be like 2027-01-15, got `{day}`")
+                    })?),
+                    None => None,
+                };
+            let strikes = match (p.min_strike, p.max_strike) {
+                (None, None) => None,
+                (Some(low), Some(high)) if low <= high => Some((low, high)),
+                _ => bail!("give both `min_strike` and `max_strike`, lowest first, or neither"),
+            };
+            if !Instrument::parse(&p.underlying).is_ok_and(|i| i.kind == AssetKind::Stock) {
+                bail!("`{}` is not a stock or index symbol", p.underlying);
+            }
+            Ok(serde_json::to_value(inner.session.desk.option_chain(
+                &ChainQuery {
+                    underlying: p.underlying,
+                    expiry,
+                    strikes,
+                },
+            )?)?)
         }))
         .await
     }
@@ -588,9 +674,10 @@ impl McpServer {
         blocking(self.with(move |inner, _| {
             let spec = p.to_spec().map_err(anyhow::Error::msg)?;
             let preview = inner.session.desk.preview(&spec)?;
+            // The preview's own spec names the exact contract.
             let mut out = json!({
-                "order": spec.summary(),
-                "spec": spec,
+                "order": preview.spec.summary(),
+                "spec": preview.spec,
                 "assessment": preview.assessment,
             });
             match preview.refusal {
@@ -848,6 +935,6 @@ mod tests {
             assert!(!left.iter().any(|n| n == name));
         }
         assert!(left.iter().any(|n| n == "bkfwob_status"));
-        assert_eq!(left.len(), 7, "{left:?}");
+        assert_eq!(left.len(), 9, "{left:?}");
     }
 }

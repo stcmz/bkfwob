@@ -24,15 +24,16 @@ use serde::Serialize;
 
 use crate::book::OrderBook;
 use crate::broker::{Broker, BrokerError, BrokerEvent, Capabilities};
-use crate::clock::SharedClock;
+use crate::clock::{SharedClock, exchange_date};
+use crate::contract::{ChainQuery, ContractTerms, OptionChain};
 use crate::guard::{Assessment, Limits, Snapshot, assess};
 use crate::journal::{Entry, Journal};
 use crate::refusal::{Refusal, RefusalCode};
 use crate::state::{Halt, StateDir};
 use crate::status::OrderStatus;
 use crate::types::{
-    Account, ClientOrderId, Fill, Mode, Order, OrderChange, OrderKind, OrderRequest, OrderSpec,
-    Position, Qty, Quote, Side,
+    Account, AssetKind, ClientOrderId, Fill, Instrument, Mode, Order, OrderChange, OrderKind,
+    OrderRequest, OrderSpec, Position, Qty, Quote, Session, Side,
 };
 
 /// How long an order of unknown fate may be missing at the broker before it is declared never
@@ -51,6 +52,8 @@ pub struct Desk<B: Broker> {
     /// Whether the id sequence has been moved past the ids the broker knows, which happens once,
     /// before this desk's first order.
     ids_synced: bool,
+    /// The account's currency, once asked.
+    currency: Option<String>,
 }
 
 /// A guardrail verdict on an order that has not been sent.
@@ -86,6 +89,8 @@ pub struct Reconciliation {
     pub external: Vec<Order>,
     /// Positions that do not equal the last baseline plus the fills since.
     pub mismatches: Vec<Mismatch>,
+    /// Contracts that left the account by expiring.
+    pub expired: Vec<String>,
     pub anomalies: Vec<String>,
     /// Whether this reconciliation halted trading.
     pub halted: bool,
@@ -109,6 +114,7 @@ impl<B: Broker> Desk<B> {
             clock,
             grace: DEFAULT_GRACE,
             ids_synced: false,
+            currency: None,
         };
         desk.refresh()?;
         Ok(desk)
@@ -191,8 +197,24 @@ impl<B: Broker> Desk<B> {
     pub fn fills(&mut self, since: Timestamp) -> Result<Vec<Fill>> {
         Ok(self.broker.fills(since)?)
     }
-    pub fn quote(&mut self, instrument: &crate::types::Instrument) -> Result<Quote> {
+    pub fn quote(&mut self, instrument: &Instrument) -> Result<Quote> {
         Ok(self.broker.quote(instrument)?)
+    }
+    pub fn contract(&mut self, instrument: &Instrument) -> Result<ContractTerms> {
+        Ok(self.broker.contract(instrument)?)
+    }
+    pub fn option_chain(&mut self, query: &ChainQuery) -> Result<OptionChain> {
+        Ok(self.broker.option_chain(query)?)
+    }
+
+    /// The name `symbol` goes by in positions and orders: a future given by month becomes its
+    /// exact contract. Asks the broker only for those.
+    pub fn exact_symbol(&mut self, symbol: &str) -> Result<String> {
+        let instrument = Instrument::parse(symbol).map_err(anyhow::Error::msg)?;
+        if instrument.name().is_some_and(|n| n.is_exact()) {
+            return Ok(symbol.into());
+        }
+        Ok(self.broker.contract(&instrument)?.instrument.symbol)
     }
     pub fn find_order(&mut self, id: &ClientOrderId) -> Result<Option<Order>> {
         Ok(self.broker.find_order(id)?)
@@ -230,35 +252,108 @@ impl<B: Broker> Desk<B> {
         Ok(orders)
     }
 
+    /// What one unit of `currency` is worth in the account's currency.
+    fn fx(&mut self, currency: &str) -> Result<Option<f64>> {
+        let account = match &self.currency {
+            Some(c) => c.clone(),
+            None => {
+                let c = self.broker.account()?.currency;
+                self.currency = Some(c.clone());
+                c
+            }
+        };
+        if account == currency {
+            return Ok(Some(1.0));
+        }
+        // Brokers list each pair one way round.
+        for (base, quote, invert) in [(currency, &*account, false), (&*account, currency, true)] {
+            let Ok(pair) = Instrument::parse(&format!("{base}.{quote}")) else {
+                continue;
+            };
+            if pair.kind != AssetKind::Forex {
+                continue;
+            }
+            match self.broker.quote(&pair) {
+                Ok(q) => {
+                    if let Some(price) = q.mid().or(q.last).filter(|p| *p > 0.0) {
+                        return Ok(Some(if invert { 1.0 / price } else { price }));
+                    }
+                }
+                Err(BrokerError::Disconnected(why)) => bail!(BrokerError::Disconnected(why)),
+                Err(_) => {}
+            }
+        }
+        Ok(None)
+    }
+
+    /// Looks up anything but a stock, and puts the exact contract into `spec`.
+    fn resolve(&mut self, spec: &mut OrderSpec) -> Result<Result<Option<ContractTerms>, Refusal>> {
+        if spec.instrument.kind == AssetKind::Stock {
+            return Ok(Ok(None));
+        }
+        match self.broker.contract(&spec.instrument) {
+            Ok(terms) => {
+                spec.instrument = terms.instrument.clone();
+                Ok(Ok(Some(terms)))
+            }
+            Err(BrokerError::Rejected(why) | BrokerError::Unsupported(why)) => {
+                Ok(Err(Refusal::new(RefusalCode::UnknownContract, why)))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn assess(
         &mut self,
-        spec: &OrderSpec,
+        spec: &mut OrderSpec,
         except: Option<&ClientOrderId>,
         charge_floor: f64,
     ) -> Result<Result<Assessment, Refusal>> {
-        if let Err(refusal) = self.check_halt().and_then(|()| self.caps.check(spec)) {
+        if let Err(refusal) = self.check_halt() {
             return Ok(Err(refusal));
         }
+        let terms = match self.resolve(spec)? {
+            Ok(terms) => terms,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let spec = &*spec;
+        if let Err(refusal) = self.caps.check(spec, terms.as_ref()) {
+            return Ok(Err(refusal));
+        }
+        // Stocks are US stocks, limited in dollars whatever the account's currency.
+        let fx = if spec.instrument.kind == AssetKind::Stock {
+            1.0
+        } else {
+            match self.fx(&spec.instrument.currency)? {
+                Some(rate) => rate,
+                None => {
+                    return Ok(Err(Refusal::new(
+                        RefusalCode::QuoteUnavailable,
+                        format!(
+                            "no exchange rate for {}, needed to value {}",
+                            spec.instrument.currency, spec.instrument
+                        ),
+                    )));
+                }
+            }
+        };
         let quote = match self.broker.quote(&spec.instrument) {
             Ok(q) => Some(q),
             Err(BrokerError::Disconnected(why)) => bail!(BrokerError::Disconnected(why)),
             Err(_) => None,
         };
-        let position = self
-            .broker
-            .positions()?
-            .iter()
-            .find(|p| p.instrument.symbol == spec.instrument.symbol)
-            .map_or(0.0, |p| p.qty);
+        let positions = self.broker.positions()?;
         let open = self.working_orders(except)?;
         let now = self.now();
-        let mut charged = self.book.notional_today(now);
+        let mut charged = self.book.notional_today(now, spec.instrument.kind);
         if let Some(t) = except.and_then(|id| self.book.get(id)) {
             charged -= t.est_notional;
         }
         let snapshot = Snapshot {
             quote: quote.as_ref(),
-            position,
+            positions: &positions,
+            terms: terms.as_ref(),
+            fx,
             open_orders: &open,
             charged_today: charged.max(0.0),
             charge_floor,
@@ -273,9 +368,10 @@ impl<B: Broker> Desk<B> {
     /// The guardrail verdict on `spec`, without sending or journaling anything.
     pub fn preview(&mut self, spec: &OrderSpec) -> Result<Preview> {
         self.refresh()?;
-        let verdict = self.assess(spec, None, 0.0)?;
+        let mut spec = spec.clone();
+        let verdict = self.assess(&mut spec, None, 0.0)?;
         Ok(Preview {
-            spec: spec.clone(),
+            spec,
             assessment: verdict.as_ref().ok().copied(),
             refusal: verdict.err(),
         })
@@ -287,12 +383,13 @@ impl<B: Broker> Desk<B> {
     /// [`BrokerError`] (see its variants for what each means for the order).
     pub fn place(&mut self, spec: &OrderSpec) -> Result<Order> {
         self.refresh()?;
-        let assessment = match self.assess(spec, None, 0.0)? {
+        let mut spec = spec.clone();
+        let assessment = match self.assess(&mut spec, None, 0.0)? {
             Ok(a) => a,
             Err(refusal) => {
                 self.record(
                     Entry::Refused {
-                        spec: spec.clone(),
+                        spec,
                         refusal: refusal.clone(),
                     },
                     false,
@@ -300,7 +397,7 @@ impl<B: Broker> Desk<B> {
                 return Err(refused(refusal));
             }
         };
-        self.send(spec, assessment.est_notional)
+        self.send(&spec, assessment.est_notional)
     }
 
     /// Closes the whole position in `symbol` at market: cancels every working order in it, then
@@ -330,20 +427,25 @@ impl<B: Broker> Desk<B> {
             Side::Buy
         };
         let qty = position.qty.abs();
-        let mut spec = OrderSpec::new(
-            position.instrument.clone(),
-            side,
-            Qty::Shares(qty),
-            OrderKind::Market,
-        );
+        // A position does not say where to trade; the contract does.
+        let instrument = match position.instrument.kind {
+            AssetKind::Stock => position.instrument.clone(),
+            _ => self.broker.contract(&position.instrument)?.instrument,
+        };
+        let mut spec = OrderSpec::new(instrument, side, Qty::Shares(qty), OrderKind::Market);
+        // These trade around the clock; waiting for the regular hours would not be an exit.
+        if matches!(spec.instrument.kind, AssetKind::Future | AssetKind::Forex) {
+            spec.session = Session::Extended;
+        }
         spec.tag = Some("flatten".into());
         let price = self
             .broker
-            .quote(&position.instrument)
+            .quote(&spec.instrument)
             .ok()
             .and_then(|q| q.reference(side))
             .unwrap_or(position.avg_cost);
-        self.send(&spec, qty * price).map(Some)
+        let value = qty * price * spec.instrument.multiplier;
+        self.send(&spec, value).map(Some)
     }
 
     /// Moves the id sequence past every `bk-...-NNNN` id the broker knows. The sequence lives in
@@ -468,11 +570,11 @@ impl<B: Broker> Desk<B> {
             bail!("nothing to change: give a new quantity and/or price");
         }
         let current = self.working(id)?;
-        let spec = change
+        let mut spec = change
             .apply(&current.spec)
             .map_err(|e| refused(Refusal::new(RefusalCode::Invalid, e)))?;
         let floor = self.book.get(id).map_or(0.0, |t| t.est_notional);
-        let assessment = match self.assess(&spec, Some(id), floor)? {
+        let assessment = match self.assess(&mut spec, Some(id), floor)? {
             Ok(a) => a,
             Err(refusal) => {
                 self.record(
@@ -744,8 +846,10 @@ impl<B: Broker> Desk<B> {
             }
         }
 
-        if let Some((base, counted)) = baseline {
-            let mut expected: BTreeMap<String, f64> = base
+        if let Some(baseline) = baseline {
+            let counted = &baseline.exec_ids;
+            let mut expected: BTreeMap<String, f64> = baseline
+                .positions
                 .iter()
                 .map(|p| (p.instrument.symbol.clone(), p.qty))
                 .collect();
@@ -763,6 +867,19 @@ impl<B: Broker> Desk<B> {
             for symbol in symbols {
                 let e = expected.get(symbol).copied().unwrap_or(0.0);
                 let a = actual.get(symbol).copied().unwrap_or(0.0);
+                let instrument = Instrument::parse(symbol).ok();
+                // A baseline from before options, futures and forex were read does not list them.
+                if !baseline.every_kind
+                    && instrument
+                        .as_ref()
+                        .is_some_and(|i| i.kind != AssetKind::Stock)
+                {
+                    continue;
+                }
+                if a == 0.0 && e != 0.0 && instrument.is_some_and(|i| has_expired(&i, now)) {
+                    report.expired.push(symbol.clone());
+                    continue;
+                }
                 if (e - a).abs() > 1e-6 {
                     report.mismatches.push(Mismatch {
                         symbol: symbol.clone(),
@@ -789,11 +906,23 @@ impl<B: Broker> Desk<B> {
             Entry::Positions {
                 positions,
                 exec_ids: fills.into_iter().map(|f| f.exec_id).collect(),
+                every_kind: true,
             },
             false,
         )?;
         Ok(())
     }
+}
+
+/// Whether the contract's last trading day is over, in New York: an option or future that is then
+/// gone was not traded away.
+fn has_expired(instrument: &Instrument, now: Timestamp) -> bool {
+    let evening = now
+        .saturating_add(SignedDuration::from_hours(8))
+        .unwrap_or(now);
+    instrument
+        .expiry()
+        .is_some_and(|day| exchange_date(evening) > day)
 }
 
 /// The refusal inside an error from the desk, if that is what it was.

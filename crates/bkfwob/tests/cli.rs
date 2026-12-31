@@ -95,6 +95,70 @@ fn a_guardrail_refusal_exits_3_and_sends_nothing() {
 }
 
 #[test]
+fn options_futures_and_forex_trade_under_their_own_limits() {
+    let env = Env::new(
+        "[broker]\nkind = \"fake\"\n[fake]\ncash = 1000000.0\n[limits.future]\n\
+         max_order_notional = 400000.0\nmax_daily_notional = 400000.0\n\
+         max_position_value = 400000.0\n",
+    );
+    // By month in, by last trading day out; and the month finds it again.
+    let future = env.run(&["buy", "ES.203003", "1", "eth", "jsonl"]);
+    assert_eq!(code(&future), 0, "{}", stderr(&future));
+    let order: serde_json::Value = serde_json::from_str(stdout(&future).trim()).unwrap();
+    assert_eq!(order["spec"]["instrument"]["symbol"], "ES.20300315");
+    assert_eq!(order["spec"]["instrument"]["multiplier"], 50.0);
+    let held = env.run(&["positions", "ES.203003", "csv"]);
+    assert!(
+        stdout(&held).contains("ES.20300315,1,"),
+        "{}",
+        stdout(&held)
+    );
+
+    let market = env.run(&["buy", "AAPL300118C00200000", "1"]);
+    assert_eq!(code(&market), 3, "{}", stderr(&market));
+    let naked = env.run(&["sell", "AAPL300118C00200000", "1", "lmt:3"]);
+    assert_eq!(code(&naked), 3);
+    assert!(
+        stderr(&naked).contains("naked-option"),
+        "{}",
+        stderr(&naked)
+    );
+
+    let pair = env.run(&["buy", "EUR.USD", "20000", "eth"]);
+    assert_eq!(code(&pair), 0, "{}", stderr(&pair));
+    assert_eq!(code(&env.run(&["buy", "EUR.USD", "40000", "eth"])), 3);
+
+    let closed = env.run(&["flatten", "ES.203003", "EUR.USD", "--yes"]);
+    assert_eq!(code(&closed), 0, "{}", stderr(&closed));
+    let left = env.run(&["positions", "csv"]);
+    assert_eq!(stdout(&left).lines().count(), 1, "{}", stdout(&left));
+    let checked = env.run(&["reconcile", "jsonl"]);
+    assert!(
+        stdout(&checked).contains("\"mismatches\":[]"),
+        "{}",
+        stdout(&checked)
+    );
+}
+
+#[test]
+fn futures_are_off_by_default() {
+    let env = Env::paper();
+    let refused = env.run(&["buy", "ES.203003", "1", "eth"]);
+    assert_eq!(code(&refused), 3);
+    assert!(
+        stderr(&refused).contains("kind-not-allowed"),
+        "{}",
+        stderr(&refused)
+    );
+    let status = env.run(&["status"]);
+    assert!(
+        stdout(&status).contains("sent today future"),
+        "{}",
+        stdout(&status)
+    );
+}
+
+#[test]
 fn preview_sends_nothing() {
     let env = Env::paper();
     let preview = env.run(&["buy", "AAPL", "usd:1000", "preview"]);

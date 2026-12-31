@@ -17,6 +17,8 @@
 //!   cancelled by the client id that placed it. Hence the stable configured client id.
 //! - Paper accounts are `DU…` (or `DF…` for advisors); the mode is read from the account id, never
 //!   from the port.
+//! - Options, futures and forex are looked up before use: the name alone does not say the
+//!   exchange, multiplier, tick or hours. The contract id found then identifies them in orders.
 //! - Notional (`usd:`) orders and fractional shares are not offered: IB's API supports them only
 //!   in narrow cases, and an order IB would silently resize is worse than one refused up front.
 
@@ -26,13 +28,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bkfwob_core::broker::{Broker, BrokerError, BrokerEvent, Capabilities};
+use bkfwob_core::clock::exchange_date;
+use bkfwob_core::contract::{ChainQuery, ContractTerms, Name, OptionChain, OptionQuote};
 use bkfwob_core::types::{
-    Account, ClientOrderId, Fill, Instrument, Mode, Order, OrderRequest, OrderSpec, Position,
-    Quote, Tif,
+    Account, AssetKind, ClientOrderId, Fill, Instrument, Mode, Order, OrderRequest, OrderSpec,
+    Position, Quote, Tif,
 };
 use ibapi::accounts::AccountGroup;
 use ibapi::accounts::{AccountSummaryResult, PositionUpdate};
 use ibapi::client::blocking::Client;
+use ibapi::contracts::{Contract, ContractDetails, SecurityType};
 use ibapi::orders::{
     ApiOnly, AutoBind, CancelOrder, CompletedOrder, ExecutionFilter, Executions, OrderData,
     OrderUpdate, Orders, PlaceOrder,
@@ -46,13 +51,17 @@ pub mod map {
     //! ibapi <-> bkfwob. Pure; no I/O.
 
     use bkfwob_core::clock::EXCHANGE_TZ;
+    use bkfwob_core::contract::{ContractTerms, Name, OptionQuote, Span, TickBand};
     use bkfwob_core::status::OrderStatus;
     use bkfwob_core::types::{
-        ClientOrderId, Fill, Instrument, Mode, Order, OrderKind, OrderSpec, Qty, Quote, Session,
-        Side, Tif, Trail,
+        AssetKind, ClientOrderId, Fill, Instrument, Mode, Order, OrderKind, OrderSpec, Qty, Quote,
+        Session, Side, Tif, Trail,
     };
     use ibapi::contracts::tick_types::TickType;
-    use ibapi::contracts::{Contract, Currency, Exchange, SecurityType, Symbol};
+    use ibapi::contracts::{
+        Contract, ContractDetails, Currency, Exchange, MarketRule, OptionRight, SecurityType,
+        Symbol,
+    };
     use ibapi::market_data::realtime::TickTypes;
     use ibapi::orders::{
         Action, CompletedOrder, ExecutionData, ExecutionSide, OrderData, OrderStatusKind,
@@ -62,7 +71,18 @@ pub mod map {
     use jiff::civil::DateTime;
     use jiff::tz::TimeZone;
 
+    /// The contract to send an order or a request for. Anything but a stock must have been looked
+    /// up first (see [`queries`]).
     pub fn contract(instrument: &Instrument) -> Contract {
+        if instrument.kind != AssetKind::Stock {
+            return Contract {
+                contract_id: instrument.conid.unwrap_or_default(),
+                security_type: Some(security_type(instrument.kind)),
+                exchange: Exchange(instrument.exchange.clone()),
+                currency: Currency(instrument.currency.clone()),
+                ..Contract::default()
+            };
+        }
         let mut contract = Contract {
             symbol: Symbol(instrument.symbol.replace('.', " ")),
             security_type: Some(SecurityType::Stock),
@@ -76,8 +96,215 @@ pub mod map {
         contract
     }
 
+    fn security_type(kind: AssetKind) -> SecurityType {
+        match kind {
+            AssetKind::Stock => SecurityType::Stock,
+            AssetKind::Option => SecurityType::Option,
+            AssetKind::Future => SecurityType::Future,
+            AssetKind::Forex => SecurityType::ForexPair,
+        }
+    }
+
+    /// What to ask IB in order to find the contract `instrument` names, most likely first.
+    pub fn queries(instrument: &Instrument) -> Vec<Contract> {
+        if instrument.conid.is_some() {
+            return vec![contract(instrument)];
+        }
+        let base = Contract {
+            security_type: Some(security_type(instrument.kind)),
+            exchange: Exchange(instrument.exchange.clone()),
+            currency: Currency(instrument.currency.clone()),
+            ..Contract::default()
+        };
+        match instrument.name() {
+            Some(Name::Option { root, .. }) => {
+                // IB's local symbol is the OCC one with the root padded to six.
+                let terms = &instrument.symbol[root.len()..];
+                vec![Contract {
+                    local_symbol: format!("{root:<6}{terms}"),
+                    ..base
+                }]
+            }
+            Some(Name::Forex { base: symbol, .. }) => vec![Contract {
+                symbol: Symbol(symbol),
+                ..base
+            }],
+            Some(Name::Future {
+                root,
+                expiry,
+                exchange,
+            }) => {
+                // A named exchange may list in another currency.
+                let base = Contract {
+                    currency: Currency(if exchange.is_some() {
+                        String::new()
+                    } else {
+                        instrument.currency.clone()
+                    }),
+                    ..base
+                };
+                let mut out = vec![Contract {
+                    symbol: Symbol(root.clone()),
+                    last_trade_date_or_contract_month: expiry.parse().ok(),
+                    ..base.clone()
+                }];
+                // IB files some contracts under another symbol (6E under EUR, SIL under SI); their
+                // local symbol starts with the root. A contract can stop trading up to two months
+                // before the one it is named for.
+                let ahead = if expiry.len() == 8 { 3 } else { 1 };
+                let year: usize = expiry[..4].parse().unwrap_or_default();
+                let month: usize = expiry[4..6].parse().unwrap_or(1);
+                for i in 0..ahead {
+                    let at = year * 12 + month - 1 + i;
+                    out.push(Contract {
+                        local_symbol: format!(
+                            "{root}{}{}",
+                            char::from(b"FGHJKMNQUVXZ"[at % 12]),
+                            at / 12 % 10
+                        ),
+                        ..base.clone()
+                    });
+                }
+                out
+            }
+            _ => vec![contract(instrument)],
+        }
+    }
+
+    /// What we call an IB contract; `None` for a kind bkfwob does not trade (combos, futures
+    /// options, bonds).
+    pub fn instrument(contract: &Contract) -> Option<Instrument> {
+        let expiry = || {
+            contract
+                .last_trade_date_or_contract_month
+                .as_ref()?
+                .date()
+                .map(|d| d.to_string())
+        };
+        let class = if contract.trading_class.is_empty() {
+            &contract.symbol.0
+        } else {
+            &contract.trading_class
+        };
+        let name = match contract.security_type.as_ref()? {
+            SecurityType::Stock => return Some(stock(contract)),
+            SecurityType::ForexPair => format!("{}.{}", contract.symbol.0, contract.currency.0),
+            SecurityType::Future => format!("{class}.{}", expiry()?),
+            SecurityType::Option => format!(
+                "{class}{}{}{:08.0}",
+                expiry()?.get(2..)?,
+                match contract.right.as_ref()? {
+                    OptionRight::Call => "C",
+                    OptionRight::Put => "P",
+                },
+                contract.strike? * 1000.0
+            ),
+            _ => return None,
+        };
+        let mut out = Instrument::parse(&name).ok()?;
+        if out.kind == AssetKind::Option {
+            out.underlying = Some(contract.symbol.0.replace(' ', "."));
+        }
+        if out.kind == AssetKind::Future {
+            out.exchange = contract.exchange.0.clone();
+        }
+        if let Some(multiplier) = contract.multiplier.filter(|m| *m > 0.0) {
+            out.multiplier = multiplier;
+        }
+        if !contract.currency.0.is_empty() {
+            out.currency = contract.currency.0.clone();
+        }
+        out.conid = (contract.contract_id > 0).then_some(contract.contract_id);
+        Some(out)
+    }
+
+    /// Of the contracts IB found, the ones `asked` can mean.
+    pub fn candidates(asked: &Instrument, found: Vec<ContractDetails>) -> Vec<ContractDetails> {
+        // IB's own algo destination is listed as another exchange for the same contract.
+        let mut found: Vec<ContractDetails> = found
+            .into_iter()
+            .filter(|d| d.contract.exchange.0 != "QBALGO")
+            .collect();
+        if asked.conid.is_none()
+            && let Some(Name::Future { root, expiry, .. }) = asked.name()
+        {
+            // SI finds both the 5,000 oz SI and the 1,000 oz SIL.
+            if found.iter().any(|d| d.contract.trading_class == root) {
+                found.retain(|d| d.contract.trading_class == root);
+            }
+            if expiry.len() == 8 {
+                found.retain(|d| {
+                    d.contract
+                        .last_trade_date_or_contract_month
+                        .as_ref()
+                        .is_some_and(|e| e.to_string() == expiry)
+                });
+            }
+        }
+        found
+    }
+
+    /// The terms of a contract. IB quotes some in cents (`price_magnifier` 100) but gives their
+    /// ticks and multiplier in dollars; here everything is in the units of the quote.
+    pub fn terms(details: &ContractDetails, rule: Option<&MarketRule>) -> Option<ContractTerms> {
+        let magnifier = f64::from(details.price_magnifier.max(1));
+        let mut instrument = instrument(&details.contract)?;
+        if instrument.kind != AssetKind::Stock {
+            instrument.exchange = details.contract.exchange.0.clone();
+            instrument.multiplier /= magnifier;
+        }
+        let mut ticks: Vec<TickBand> = rule
+            .map(|r| r.price_increments.iter())
+            .into_iter()
+            .flatten()
+            .map(|p| TickBand {
+                from: p.low_edge * magnifier,
+                step: p.increment * magnifier,
+            })
+            .collect();
+        if ticks.is_empty() && details.min_tick > 0.0 {
+            ticks.push(TickBand {
+                from: 0.0,
+                step: details.min_tick * magnifier,
+            });
+        }
+        ticks.sort_by(|a, b| a.from.total_cmp(&b.from));
+        Some(ContractTerms {
+            last_trade_date: instrument.expiry(),
+            instrument,
+            description: details.long_name.clone(),
+            ticks,
+            trading_hours: hours(&details.trading_hours, &details.time_zone_id),
+            regular_hours: hours(&details.liquid_hours, &details.time_zone_id),
+        })
+    }
+
+    /// `20261231:0930-20261231:1600` in the zone IB names; `20270101:CLOSED` is no session.
+    pub fn hours(entries: &[String], zone: &str) -> Vec<Span> {
+        let Ok(tz) = TimeZone::get(zone) else {
+            return Vec::new();
+        };
+        let at = |text: &str| {
+            DateTime::strptime("%Y%m%d:%H%M", text)
+                .ok()?
+                .to_zoned_datetime(tz.clone())
+                .ok()
+                .map(|z| z.timestamp())
+        };
+        entries
+            .iter()
+            .filter_map(|entry| {
+                let (from, to) = entry.trim().split_once('-')?;
+                Some(Span {
+                    from: at(from)?,
+                    to: at(to)?,
+                })
+            })
+            .collect()
+    }
+
     /// IB writes class shares with a space (`BRK B`); the toolchain writes `BRK.B`.
-    pub fn instrument(contract: &Contract) -> Instrument {
+    fn stock(contract: &Contract) -> Instrument {
         let mut instrument = Instrument::stock(contract.symbol.0.replace(' ', "."));
         instrument.currency = if contract.currency.0.is_empty() {
             "USD".into()
@@ -115,7 +342,9 @@ pub mod map {
                 Tif::Gtc => TimeInForce::GoodTillCanceled,
                 Tif::Ioc => TimeInForce::ImmediateOrCancel,
             },
-            outside_rth: spec.session == Session::Extended,
+            // Forex has no other hours to be outside of, and IB warns about the flag.
+            outside_rth: spec.session == Session::Extended
+                && spec.instrument.kind != AssetKind::Forex,
             order_ref: client_id.to_string(),
             account: account.to_string(),
             transmit: true,
@@ -215,13 +444,10 @@ pub mod map {
     }
 
     /// The spec of an IB order whose size, as ordered, is `qty`; `None` for something bkfwob
-    /// does not model (options, combos, algos).
+    /// does not model (combos, algos).
     fn spec_of(contract: &Contract, ib: &ibapi::orders::Order, qty: f64) -> Option<OrderSpec> {
-        if contract.security_type != Some(SecurityType::Stock) {
-            return None;
-        }
         Some(OrderSpec {
-            instrument: instrument(contract),
+            instrument: instrument(contract)?,
             side: match ib.action {
                 Action::Buy => Side::Buy,
                 _ => Side::Sell,
@@ -233,7 +459,13 @@ pub mod map {
                 TimeInForce::ImmediateOrCancel => Tif::Ioc,
                 _ => Tif::Day,
             },
-            session: if ib.outside_rth {
+            // Forex has no other hours, and IB drops the flag from a future's market order, which
+            // works whenever the contract trades.
+            session: if ib.outside_rth
+                || contract.security_type == Some(SecurityType::ForexPair)
+                || (contract.security_type == Some(SecurityType::Future)
+                    && ib.order_type == Some(OrderType::Market))
+            {
                 Session::Extended
             } else {
                 Session::Rth
@@ -344,9 +576,56 @@ pub mod map {
     }
 
     /// Whether a snapshot has everything [`quote`] uses, so collection can stop early.
-    pub fn quote_complete(ticks: &[TickTypes]) -> bool {
+    pub fn quote_complete(kind: AssetKind, ticks: &[TickTypes]) -> bool {
         let (q, _, traded_at) = quote_parts(ticks);
-        q.bid.is_some() && q.ask.is_some() && q.last.is_some() && traded_at.is_some()
+        let touch = q.bid.is_some() && q.ask.is_some();
+        match kind {
+            // A currency pair has no trades, and an option may not have had one yet.
+            AssetKind::Forex | AssetKind::Option => touch,
+            _ => touch && q.last.is_some() && traded_at.is_some(),
+        }
+    }
+
+    /// An option's quote with its greeks, preferring the ones from IB's model over those implied
+    /// by a single price.
+    pub fn option_quote(
+        instrument: &Instrument,
+        ticks: &[TickTypes],
+        now: Timestamp,
+    ) -> OptionQuote {
+        let mut greeks = None;
+        for tick in ticks {
+            if let TickTypes::OptionComputation(c) = tick
+                && (greeks.is_none()
+                    || matches!(
+                        c.tick_type,
+                        TickType::ModelOption | TickType::DelayedModelOption
+                    ))
+            {
+                greeks = Some(c);
+            }
+        }
+        OptionQuote {
+            quote: quote(instrument, ticks, now).unwrap_or(Quote {
+                instrument: instrument.clone(),
+                bid: None,
+                ask: None,
+                last: None,
+                time: None,
+            }),
+            implied_volatility: greeks.and_then(|g| g.implied_volatility),
+            delta: greeks.and_then(|g| g.delta),
+            gamma: greeks.and_then(|g| g.gamma),
+            theta: greeks.and_then(|g| g.theta),
+            vega: greeks.and_then(|g| g.vega),
+        }
+    }
+
+    pub fn has_greeks(ticks: &[TickTypes]) -> bool {
+        ticks.iter().any(|t| {
+            matches!(t, TickTypes::OptionComputation(c)
+                if matches!(c.tick_type, TickType::ModelOption | TickType::DelayedModelOption))
+        })
     }
 
     /// A quote from snapshot ticks.
@@ -392,13 +671,14 @@ pub mod map {
         dt.to_zoned_datetime(tz).ok().map(|z| z.timestamp())
     }
 
-    pub fn fill(data: &ExecutionData, commission: Option<f64>, now: Timestamp) -> Fill {
+    /// `None` for an execution in something bkfwob does not trade, or in a combo as a whole.
+    pub fn fill(data: &ExecutionData, commission: Option<f64>, now: Timestamp) -> Option<Fill> {
         let e = &data.execution;
-        Fill {
+        Some(Fill {
             exec_id: e.execution_id.clone(),
             client_id: client_id(&e.order_ref, e.perm_id),
             broker_order_id: Some(e.order_id.to_string()),
-            instrument: instrument(&data.contract),
+            instrument: instrument(&data.contract)?,
             side: match e.side {
                 ExecutionSide::Bought => Side::Buy,
                 ExecutionSide::Sold => Side::Sell,
@@ -407,7 +687,7 @@ pub mod map {
             price: e.price,
             commission,
             time: exec_time(&e.time).unwrap_or(now),
-        }
+        })
     }
 }
 
@@ -459,6 +739,9 @@ pub struct IbkrBroker {
     events: Receiver<BrokerEvent>,
     /// Execution id -> commission, filled in by the event thread as reports arrive.
     commissions: Arc<Mutex<HashMap<String, f64>>>,
+    /// Contracts looked up, by every name they were asked for, and the day they were: hours
+    /// cover about a week and a last trading day comes closer.
+    contracts: HashMap<String, (jiff::civil::Date, ContractTerms)>,
 }
 
 impl IbkrBroker {
@@ -529,6 +812,7 @@ impl IbkrBroker {
             timeout: Duration::from_secs(config.timeout_secs.max(1)),
             events,
             commissions,
+            contracts: HashMap::new(),
         })
     }
 
@@ -549,17 +833,149 @@ impl IbkrBroker {
     }
 
     fn completed_order_data(&self) -> Result<Vec<CompletedOrder>, BrokerError> {
-        let subscription = self
-            .client
-            .completed_orders(ApiOnly::No)
-            .map_err(|e| classify(e, false))?;
-        let mut done = Vec::new();
-        for item in subscription.timeout_iter(self.timeout) {
-            if let SubscriptionItem::Data(order) = item.map_err(|e| classify(e, false))? {
-                done.push(order);
+        completed_orders(&self.client, self.timeout)
+    }
+
+    /// The contracts matching `query`; none is not an error.
+    fn details(&self, query: &Contract) -> Result<Vec<ContractDetails>, BrokerError> {
+        match self.client.contract_details(query).fetch() {
+            Ok(found) => Ok(found),
+            // "No security definition has been found for the request."
+            Err(ibapi::Error::Notice(n)) if n.code == 200 => Ok(Vec::new()),
+            Err(e) => Err(classify(e, false)),
+        }
+    }
+
+    fn look_up(&mut self, asked: &Instrument) -> Result<ContractTerms, BrokerError> {
+        let today = exchange_date(Self::now());
+        if let Some((day, terms)) = self.contracts.get(&asked.symbol)
+            && *day == today
+        {
+            return Ok(terms.clone());
+        }
+        let mut found = Vec::new();
+        for query in map::queries(asked) {
+            found = map::candidates(asked, self.details(&query)?);
+            if !found.is_empty() {
+                break;
             }
         }
-        Ok(done)
+        let details = match found.as_slice() {
+            [only] => only,
+            [] => {
+                return Err(BrokerError::Rejected(format!(
+                    "IB knows no contract {asked}"
+                )));
+            }
+            // The same contract on several exchanges is still one contract.
+            [first, rest @ ..]
+                if asked.conid.is_some()
+                    && rest
+                        .iter()
+                        .all(|d| d.contract.contract_id == first.contract.contract_id) =>
+            {
+                first
+            }
+            many => {
+                let names: Vec<String> = many
+                    .iter()
+                    .map(|d| {
+                        let c = &d.contract;
+                        let name =
+                            map::instrument(c).map_or_else(|| c.local_symbol.clone(), |i| i.symbol);
+                        format!("{name}@{}", c.exchange.0)
+                    })
+                    .collect();
+                return Err(BrokerError::Rejected(format!(
+                    "{asked} is ambiguous; name one of {}",
+                    names.join(", ")
+                )));
+            }
+        };
+        // Without its rule, the smallest tick stands in; IB still rejects a price off the grid.
+        let rule = details
+            .market_rule_id(&details.contract.exchange.0)
+            .and_then(|id| self.client.market_rule(id).ok());
+        let terms = map::terms(details, rule.as_ref())
+            .ok_or_else(|| BrokerError::Unsupported(format!("trading {asked}")))?;
+        for name in [&asked.symbol, &terms.instrument.symbol] {
+            self.contracts.insert(name.clone(), (today, terms.clone()));
+        }
+        Ok(terms)
+    }
+
+    /// Replaces an instrument read off an order, position or fill by the looked-up one. IB leaves
+    /// out there that a contract is quoted in cents, which only futures are.
+    fn settle(&mut self, instrument: &mut Instrument) {
+        if instrument.kind == AssetKind::Future
+            && let Ok(terms) = self.look_up(instrument)
+        {
+            *instrument = terms.instrument;
+        }
+    }
+
+    /// The stock or index options are written on.
+    fn underlying(&mut self, symbol: &str) -> Result<ContractDetails, BrokerError> {
+        let stock = Contract::stock(symbol.replace('.', " ")).build();
+        let index = Contract {
+            symbol: symbol.into(),
+            security_type: Some(SecurityType::Index),
+            exchange: "".into(),
+            ..Contract::default()
+        };
+        for query in [stock, index] {
+            let Some(details) = self.details(&query)?.into_iter().next() else {
+                continue;
+            };
+            return Ok(details);
+        }
+        Err(BrokerError::Rejected(format!(
+            "IB knows no stock or index {symbol}"
+        )))
+    }
+
+    fn last_price(&self, symbol: &str, contract: &Contract) -> Option<f64> {
+        let probe = Instrument::stock(symbol);
+        let last = |ticks: &[_]| {
+            map::quote(&probe, ticks, Self::now()).and_then(|q| q.last.or_else(|| q.mid()))
+        };
+        let stream = self.client.market_data(contract).subscribe().ok()?;
+        let wait = self.timeout.min(OPTION_QUOTE_WAIT);
+        let ticks = match stream.collect_until(wait, |t| last(t).is_some()) {
+            Ok(ticks) => ticks,
+            Err(partial) => partial.rows,
+        };
+        last(&ticks)
+    }
+
+    /// Quotes and greeks for many options at once.
+    fn option_quotes(&self, options: &[Instrument]) -> Vec<OptionQuote> {
+        // Streams, as in `quote`; dropping them ends them.
+        let contracts: Vec<Contract> = options.iter().map(map::contract).collect();
+        let snapshots: Vec<_> = contracts
+            .iter()
+            .map(|c| self.client.market_data(c).subscribe())
+            .collect();
+        let deadline = Instant::now() + self.timeout.min(OPTION_QUOTE_WAIT);
+        options
+            .iter()
+            .zip(snapshots)
+            .map(|(instrument, snapshot)| {
+                let left = deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(20));
+                let ticks = match snapshot.map(|s| {
+                    s.collect_until(left, |t| {
+                        map::quote_complete(AssetKind::Option, t) && map::has_greeks(t)
+                    })
+                }) {
+                    Ok(Ok(ticks)) => ticks,
+                    Ok(Err(partial)) => partial.rows,
+                    Err(_) => Vec::new(),
+                };
+                map::option_quote(instrument, &ticks, Self::now())
+            })
+            .collect()
     }
 
     /// IB's numeric id for one of our orders, checking it can be changed from this client.
@@ -723,8 +1139,7 @@ fn list_fills(
     let now = Timestamp::now();
     Ok(executions
         .iter()
-        .filter(|e| e.contract.security_type == Some(ibapi::contracts::SecurityType::Stock))
-        .map(|e| {
+        .filter_map(|e| {
             let id = &e.execution.execution_id;
             let commission = commissions.get(id).or_else(|| known.get(id)).copied();
             map::fill(e, commission, now)
@@ -733,12 +1148,17 @@ fn list_fills(
         .collect())
 }
 
+/// How long to wait for option quotes; streams answer in a second or two, or not at all while the
+/// market is shut.
+const OPTION_QUOTE_WAIT: Duration = Duration::from_secs(4);
+
 /// Follows the orders of the login's *other* client ids, for `watch`.
 ///
 /// IB pushes them to the master client id, but ibapi routes another client's frames only to
 /// open-order listings, never to `order_update_stream`. The `auto_open_orders` stream is the
 /// listing with no end, so it receives them for as long as it is held. Other clients' executions
-/// are not delivered at all: they are fetched when an order's filled quantity grows.
+/// are not delivered at all, and once the client that placed an order has disconnected IB stops
+/// pushing its status too. So both are also polled.
 struct Watcher {
     client: Arc<Client>,
     account: String,
@@ -760,11 +1180,30 @@ struct Watched {
     sent: Option<Order>,
 }
 
+/// Reads a list of finished orders to its end.
+fn completed_orders(
+    client: &Client,
+    timeout: Duration,
+) -> Result<Vec<CompletedOrder>, BrokerError> {
+    let subscription = client
+        .completed_orders(ApiOnly::No)
+        .map_err(|e| classify(e, false))?;
+    let mut done = Vec::new();
+    for item in subscription.timeout_iter(timeout) {
+        if let SubscriptionItem::Data(order) = item.map_err(|e| classify(e, false))? {
+            done.push(order);
+        }
+    }
+    Ok(done)
+}
+
 /// The watcher's receiver is gone: the session ended.
 struct Closed;
 
 impl Watcher {
     const TICK: Duration = Duration::from_millis(500);
+    /// How often to look for what IB did not push.
+    const POLL: Duration = Duration::from_secs(3);
 
     fn new(
         client: Arc<Client>,
@@ -841,6 +1280,7 @@ impl Watcher {
             return self.notice("cannot follow other clients' orders; retrying".into());
         };
         self.list();
+        let mut polled = Instant::now();
         loop {
             let asked = Instant::now();
             match stream.next_timeout(Self::TICK) {
@@ -853,7 +1293,14 @@ impl Watcher {
                 None if asked.elapsed() < Self::TICK / 2 => return Ok(()),
                 None => {}
             }
-            self.collect_fills()?;
+            let due = polled.elapsed() >= Self::POLL;
+            if due || !self.awaited.is_empty() {
+                self.collect_fills()?;
+            }
+            if due {
+                self.collect_ended()?;
+                polled = Instant::now();
+            }
         }
     }
 
@@ -919,11 +1366,39 @@ impl Watcher {
         self.send(BrokerEvent::Order { order })
     }
 
-    /// Fetches the executions behind a filled quantity that grew, trying again while they lag.
-    fn collect_fills(&mut self) -> Result<(), Closed> {
-        if self.awaited.is_empty() {
+    /// Reports how orders ended that left the open list without a word.
+    fn collect_ended(&mut self) -> Result<(), Closed> {
+        let live = |w: &Watched| w.sent.as_ref().is_some_and(|o| o.status.is_live());
+        if !self.orders.values().any(live) {
             return Ok(());
         }
+        let Ok(done) = completed_orders(&self.client, self.timeout) else {
+            return Ok(());
+        };
+        let now = Timestamp::now();
+        for order in done
+            .iter()
+            .filter_map(|c| map::order_from_completed(c, now))
+        {
+            let Some(watched) = self.orders.values_mut().find(|w| {
+                w.sent
+                    .as_ref()
+                    .is_some_and(|o| o.client_id == order.client_id && o.status.is_live())
+            }) else {
+                continue;
+            };
+            let order = Order {
+                broker_id: watched.sent.as_ref().and_then(|o| o.broker_id.clone()),
+                ..order
+            };
+            watched.sent = Some(order.clone());
+            self.send(BrokerEvent::Order { order })?;
+        }
+        Ok(())
+    }
+
+    /// Fetches the executions behind a filled quantity that grew, trying again while they lag.
+    fn collect_fills(&mut self) -> Result<(), Closed> {
         let fills = list_fills(
             &self.client,
             &self.account,
@@ -1007,9 +1482,7 @@ fn spawn_event_thread(
                             .lock()
                             .ok()
                             .and_then(|c| c.get(&e.execution.execution_id).copied());
-                        Some(BrokerEvent::Fill {
-                            fill: map::fill(&e, commission, now),
-                        })
+                        map::fill(&e, commission, now).map(|fill| BrokerEvent::Fill { fill })
                     }
                     Ok(SubscriptionItem::Data(OrderUpdate::CommissionAndFeesReport(r))) => {
                         if let Ok(mut c) = commissions.lock() {
@@ -1114,11 +1587,11 @@ impl Broker for IbkrBroker {
             match item.map_err(|e| classify(e, false))? {
                 SubscriptionItem::Data(PositionUpdate::Position(p)) => {
                     if p.account == self.account
-                        && p.contract.security_type == Some(ibapi::contracts::SecurityType::Stock)
                         && p.position != 0.0
+                        && let Some(instrument) = map::instrument(&p.contract)
                     {
                         out.push(Position {
-                            instrument: map::instrument(&p.contract),
+                            instrument,
                             qty: p.position,
                             avg_cost: p.average_cost,
                         });
@@ -1134,54 +1607,172 @@ impl Broker for IbkrBroker {
             }
         }
         subscription.cancel();
+        for position in &mut out {
+            self.settle(&mut position.instrument);
+            // IB's average cost of an option or future is for the whole contract.
+            position.avg_cost /= position.instrument.multiplier;
+        }
         Ok(out)
     }
 
     fn open_orders(&mut self) -> Result<Vec<Order>, BrokerError> {
         let now = Self::now();
-        Ok(self
+        let mut orders: Vec<Order> = self
             .open_order_data()?
             .iter()
             .filter(|(d, _)| d.order.account.is_empty() || d.order.account == self.account)
             .filter_map(|(d, s)| map::order_from(d, s.as_ref(), now))
             .filter(|o| o.status.is_live())
-            .collect())
+            .collect();
+        for order in &mut orders {
+            self.settle(&mut order.spec.instrument);
+        }
+        Ok(orders)
     }
 
     fn find_order(&mut self, id: &ClientOrderId) -> Result<Option<Order>, BrokerError> {
         let now = Self::now();
         let matches = |d: &OrderData| map::client_id(&d.order.order_ref, d.order.perm_id) == *id;
-        if let Some((d, s)) = self.open_order_data()?.iter().find(|(d, _)| matches(d)) {
-            return Ok(map::order_from(d, s.as_ref(), now));
+        let open = self.open_order_data()?;
+        let mut order = match open.iter().find(|(d, _)| matches(d)) {
+            Some((d, s)) => map::order_from(d, s.as_ref(), now),
+            None => self
+                .completed_order_data()?
+                .iter()
+                .find(|c| map::client_id(&c.order.order_ref, c.order.perm_id) == *id)
+                .and_then(|c| map::order_from_completed(c, now)),
+        };
+        if let Some(order) = &mut order {
+            self.settle(&mut order.spec.instrument);
         }
-        Ok(self
-            .completed_order_data()?
-            .iter()
-            .find(|c| map::client_id(&c.order.order_ref, c.order.perm_id) == *id)
-            .and_then(|c| map::order_from_completed(c, now)))
+        Ok(order)
     }
 
     fn fills(&mut self, since: Timestamp) -> Result<Vec<Fill>, BrokerError> {
-        list_fills(
+        let mut fills = list_fills(
             &self.client,
             &self.account,
             self.timeout,
             &self.commissions,
             since,
-        )
+        )?;
+        for fill in &mut fills {
+            self.settle(&mut fill.instrument);
+        }
+        Ok(fills)
+    }
+
+    fn contract(&mut self, instrument: &Instrument) -> Result<ContractTerms, BrokerError> {
+        self.look_up(instrument)
+    }
+
+    fn option_chain(&mut self, query: &ChainQuery) -> Result<OptionChain, BrokerError> {
+        const NEAREST: usize = 10;
+        const MOST: usize = 60;
+        let underlying = self.underlying(&query.underlying)?;
+        let mut expiries = Vec::new();
+        let chains = self
+            .client
+            .option_chain(
+                underlying.contract.symbol.clone(),
+                underlying
+                    .contract
+                    .security_type
+                    .clone()
+                    .unwrap_or(SecurityType::Stock),
+                underlying.contract.contract_id,
+            )
+            .subscribe()
+            .map_err(|e| classify(e, false))?;
+        for item in chains.timeout_iter(self.timeout) {
+            if let SubscriptionItem::Data(chain) = item.map_err(|e| classify(e, false))?
+                && chain.exchange == "SMART"
+            {
+                expiries.extend(chain.expirations.iter().filter_map(|e| {
+                    let text = e.date()?.to_string();
+                    jiff::civil::Date::strptime("%Y%m%d", text).ok()
+                }));
+            }
+        }
+        expiries.sort();
+        expiries.dedup();
+        let mut out = OptionChain {
+            underlying: query.underlying.clone(),
+            underlying_price: None,
+            expiries,
+            options: Vec::new(),
+        };
+        let Some(expiry) = query.expiry else {
+            return Ok(out);
+        };
+        let listed = self.details(&Contract {
+            symbol: underlying.contract.symbol.clone(),
+            security_type: Some(SecurityType::Option),
+            last_trade_date_or_contract_month: expiry.strftime("%Y%m%d").to_string().parse().ok(),
+            ..Contract::default()
+        })?;
+        let mut options: Vec<(f64, bool, Instrument)> = listed
+            .iter()
+            .filter_map(|d| map::terms(d, None))
+            .filter_map(|t| match t.instrument.name() {
+                Some(Name::Option { strike, call, .. }) => Some((strike, !call, t.instrument)),
+                _ => None,
+            })
+            .collect();
+        if options.is_empty() {
+            return Err(BrokerError::Rejected(format!(
+                "no {} options expire on {expiry}",
+                query.underlying
+            )));
+        }
+        options.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then(a.1.cmp(&b.1))
+                .then_with(|| a.2.symbol.cmp(&b.2.symbol))
+        });
+        let (low, high) = query.strikes.unwrap_or_else(|| {
+            let mut strikes: Vec<f64> = options.iter().map(|o| o.0).collect();
+            strikes.dedup();
+            out.underlying_price = self.last_price(&query.underlying, &underlying.contract);
+            let at = out.underlying_price.unwrap_or(strikes[strikes.len() / 2]);
+            let middle = strikes.partition_point(|s| *s < at);
+            let from = middle.saturating_sub(NEAREST / 2);
+            let to = (from + NEAREST).min(strikes.len());
+            (strikes[from.min(to - 1)], strikes[to - 1])
+        });
+        options.retain(|o| (low..=high).contains(&o.0));
+        if options.len() > MOST {
+            return Err(BrokerError::Rejected(format!(
+                "{} options between {low} and {high}; quote at most {MOST} at a time by naming \
+                 closer strikes",
+                options.len()
+            )));
+        }
+        let instruments: Vec<Instrument> = options.into_iter().map(|o| o.2).collect();
+        out.options = self.option_quotes(&instruments);
+        Ok(out)
     }
 
     fn quote(&mut self, instrument: &Instrument) -> Result<Quote, BrokerError> {
+        let looked_up;
+        let instrument = if instrument.kind == AssetKind::Stock {
+            instrument
+        } else {
+            looked_up = self.look_up(instrument)?.instrument;
+            &looked_up
+        };
         let contract = map::contract(instrument);
-        let subscription = self
-            .client
-            .market_data(&contract)
-            .snapshot()
-            .subscribe()
-            .map_err(|e| classify(e, false))?;
+        let request = self.client.market_data(&contract);
         // IB holds a snapshot open for up to ~11 s before ending it; stop as soon as the parts
-        // that matter are in.
-        let collected = subscription.collect_until(self.timeout, map::quote_complete);
+        // that matter are in. An option's bid and ask may come only at that end, but at once in a
+        // stream.
+        let (request, wait) = match instrument.kind {
+            AssetKind::Option => (request, self.timeout.min(OPTION_QUOTE_WAIT)),
+            _ => (request.snapshot(), self.timeout),
+        };
+        let subscription = request.subscribe().map_err(|e| classify(e, false))?;
+        let collected =
+            subscription.collect_until(wait, |ticks| map::quote_complete(instrument.kind, ticks));
         subscription.cancel();
         // A rejection (no market data permission, an unknown contract) ends the stream with an
         // error; whatever arrived before it may still make a quote.
@@ -1245,7 +1836,14 @@ impl Broker for IbkrBroker {
 
     fn next_event(&mut self, timeout: Duration) -> Result<Option<BrokerEvent>, BrokerError> {
         match self.events.recv_timeout(timeout) {
-            Ok(event) => Ok(Some(event)),
+            Ok(mut event) => {
+                match &mut event {
+                    BrokerEvent::Order { order } => self.settle(&mut order.spec.instrument),
+                    BrokerEvent::Fill { fill } => self.settle(&mut fill.instrument),
+                    _ => {}
+                }
+                Ok(Some(event))
+            }
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => Err(BrokerError::Disconnected(
                 "the IB event thread stopped".into(),
@@ -1334,7 +1932,7 @@ mod tests {
     fn class_shares_use_a_space_at_ib() {
         let c = map::contract(&Instrument::stock("BRK.B"));
         assert_eq!(c.symbol.0, "BRK B");
-        assert_eq!(map::instrument(&c).symbol, "BRK.B");
+        assert_eq!(map::instrument(&c).unwrap().symbol, "BRK.B");
     }
 
     #[test]
@@ -1446,9 +2044,161 @@ mod tests {
 }
 
 #[cfg(test)]
+mod contract_tests {
+    //! Contracts as IB paper returned them on 2026-12-31.
+
+    use super::map;
+    use bkfwob_core::contract::TickBand;
+    use bkfwob_core::types::{AssetKind, Instrument};
+    use ibapi::contracts::{Contract, ContractDetails, OptionRight, SecurityType};
+
+    fn future(symbol: &str, class: &str, date: &str, exchange: &str, mult: f64) -> ContractDetails {
+        ContractDetails {
+            contract: Contract {
+                contract_id: 1,
+                symbol: symbol.into(),
+                trading_class: class.into(),
+                security_type: Some(SecurityType::Future),
+                last_trade_date_or_contract_month: date.parse().ok(),
+                exchange: exchange.into(),
+                multiplier: Some(mult),
+                ..Contract::default()
+            },
+            price_magnifier: 1,
+            min_tick: 0.005,
+            ..ContractDetails::default()
+        }
+    }
+
+    fn parse(symbol: &str) -> Instrument {
+        Instrument::parse(symbol).unwrap()
+    }
+
+    #[test]
+    fn a_month_becomes_the_exact_contract() {
+        let found = vec![
+            future("ES", "ES", "20270319", "CME", 50.0),
+            future("ES", "ES", "20270319", "QBALGO", 50.0),
+        ];
+        let left = map::candidates(&parse("ES.202703"), found);
+        assert_eq!(left.len(), 1);
+        let terms = map::terms(&left[0], None).unwrap();
+        assert_eq!(terms.instrument.symbol, "ES.20270319");
+        assert_eq!(terms.instrument.exchange, "CME");
+        assert_eq!(terms.instrument.multiplier, 50.0);
+        assert_eq!(terms.last_trade_date.unwrap().to_string(), "2027-03-19");
+    }
+
+    #[test]
+    fn contracts_sharing_a_symbol_are_told_apart_by_class() {
+        let found = || {
+            vec![
+                future("SI", "SI", "20270329", "COMEX", 5000.0),
+                future("SI", "SIL", "20270329", "COMEX", 1000.0),
+            ]
+        };
+        let big = map::candidates(&parse("SI.202703"), found());
+        assert_eq!(big.len(), 1);
+        assert_eq!(big[0].contract.multiplier, Some(5000.0));
+        let small = map::instrument(&found()[1].contract).unwrap();
+        assert_eq!(small.symbol, "SIL.20270329");
+        // Asked for by its own class, IB only finds it by local symbol.
+        let queries = map::queries(&parse("SIL.202703"));
+        assert_eq!(queries[1].local_symbol, "SILH7");
+    }
+
+    #[test]
+    fn an_exact_date_is_searched_in_the_months_it_can_be_named_for() {
+        // Crude for March stops trading in February.
+        let locals: Vec<String> = map::queries(&parse("CL.20270222"))
+            .into_iter()
+            .skip(1)
+            .map(|q| q.local_symbol)
+            .collect();
+        assert_eq!(locals, ["CLG7", "CLH7", "CLJ7"]);
+        assert_eq!(
+            map::queries(&parse("CL.20261221"))[2].local_symbol,
+            "CLF7",
+            "into the next year"
+        );
+    }
+
+    #[test]
+    fn a_contract_quoted_in_cents_is_valued_in_dollars() {
+        let mut corn = future("ZC", "ZC", "20270312", "CBOT", 5000.0);
+        corn.price_magnifier = 100;
+        corn.min_tick = 0.0025;
+        let terms = map::terms(&corn, None).unwrap();
+        // 449 x 50 = $22,450.
+        assert_eq!(terms.instrument.multiplier, 50.0);
+        assert_eq!(
+            terms.ticks,
+            [TickBand {
+                from: 0.0,
+                step: 0.25
+            }]
+        );
+    }
+
+    #[test]
+    fn options_and_pairs_round_trip() {
+        let query = &map::queries(&parse("AAPL270115C00250000"))[0];
+        assert_eq!(query.local_symbol, "AAPL  270115C00250000");
+        assert_eq!(query.security_type, Some(SecurityType::Option));
+        let spx = map::instrument(&Contract {
+            contract_id: 913_169_079,
+            symbol: "SPX".into(),
+            trading_class: "SPXW".into(),
+            security_type: Some(SecurityType::Option),
+            last_trade_date_or_contract_month: "20270115".parse().ok(),
+            right: Some(OptionRight::Put),
+            strike: Some(5800.0),
+            multiplier: Some(100.0),
+            ..Contract::default()
+        })
+        .unwrap();
+        assert_eq!(spx.symbol, "SPXW270115P05800000");
+        assert_eq!(spx.underlying.as_deref(), Some("SPX"));
+        assert_eq!(map::contract(&spx).contract_id, 913_169_079);
+
+        let pair = map::instrument(&Contract {
+            contract_id: 12_087_792,
+            symbol: "EUR".into(),
+            security_type: Some(SecurityType::ForexPair),
+            currency: "USD".into(),
+            ..Contract::default()
+        })
+        .unwrap();
+        assert_eq!(
+            (pair.symbol.as_str(), pair.kind),
+            ("EUR.USD", AssetKind::Forex)
+        );
+        assert_eq!(pair.exchange, "IDEALPRO");
+        let combo = Contract {
+            security_type: Some(SecurityType::Spread),
+            ..Contract::default()
+        };
+        assert!(map::instrument(&combo).is_none());
+    }
+
+    #[test]
+    fn hours_are_read_in_the_contracts_zone() {
+        let entries = [
+            "20261230:1700-20261231:1600".to_string(),
+            "20270101:CLOSED".to_string(),
+        ];
+        let spans = map::hours(&entries, "US/Central");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].from.to_string(), "2026-12-30T23:00:00Z");
+        assert_eq!(spans[0].to.to_string(), "2026-12-31T22:00:00Z");
+        assert!(map::hours(&entries, "Nowhere/Land").is_empty());
+    }
+}
+
+#[cfg(test)]
 mod quote_tests {
     use super::map;
-    use bkfwob_core::types::Instrument;
+    use bkfwob_core::types::{AssetKind, Instrument};
     use ibapi::contracts::tick_types::TickType;
     use ibapi::market_data::realtime::{TickAttribute, TickPrice, TickString, TickTypes};
     use jiff::Timestamp;
@@ -1483,7 +2233,7 @@ mod quote_tests {
             price(TickType::Last, 333.37),
             traded_at(friday_close.as_second()),
         ];
-        assert!(map::quote_complete(&ticks));
+        assert!(map::quote_complete(AssetKind::Stock, &ticks));
         let q = map::quote(&Instrument::stock("AAPL"), &ticks, now()).unwrap();
         assert_eq!(q.time, Some(friday_close));
         assert_eq!(
@@ -1495,7 +2245,7 @@ mod quote_tests {
     #[test]
     fn without_a_trade_time_delayed_data_is_aged_and_live_data_is_now() {
         let delayed = [price(TickType::DelayedLast, 100.0)];
-        assert!(!map::quote_complete(&delayed));
+        assert!(!map::quote_complete(AssetKind::Stock, &delayed));
         let q = map::quote(&Instrument::stock("X"), &delayed, now()).unwrap();
         assert_eq!(q.time.unwrap().as_second(), now().as_second() - 900);
         let live = [price(TickType::Bid, 100.0)];

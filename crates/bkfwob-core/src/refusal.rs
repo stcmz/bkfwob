@@ -26,6 +26,18 @@ pub enum RefusalCode {
     Collar,
     /// A sell larger than the position not already committed to other sells.
     Oversell,
+    /// An option sale not covered by what is held.
+    NakedOption,
+    /// This kind of instrument is switched off in the limits.
+    KindNotAllowed,
+    /// More contracts than one order may have.
+    MaxContracts,
+    /// The broker knows no such contract, or several.
+    UnknownContract,
+    /// An opening order on the contract's last trading day.
+    LastTradingDay,
+    /// A market order while the contract does not trade.
+    MarketClosed,
     QuoteUnavailable,
     QuoteStale,
     /// The order is finished and cannot be changed.

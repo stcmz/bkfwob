@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use bkfwob_core::broker::{Broker, BrokerError, BrokerEvent, Capabilities};
 use bkfwob_core::clock;
+use bkfwob_core::contract::{ChainQuery, ContractTerms, OptionChain};
 use bkfwob_core::desk::Desk;
 use bkfwob_core::fake::FakeBroker;
 use bkfwob_core::guard::{LIVE_ENV, live_gate};
@@ -59,6 +60,15 @@ impl Broker for AnyBroker {
     }
     fn quote(&mut self, instrument: &Instrument) -> Result<Quote, BrokerError> {
         each!(self, b => b.quote(instrument))
+    }
+    fn contract(&mut self, instrument: &Instrument) -> Result<ContractTerms, BrokerError> {
+        each!(self, b => b.contract(instrument))
+    }
+    fn option_chain(&mut self, query: &ChainQuery) -> Result<OptionChain, BrokerError> {
+        each!(self, b => b.option_chain(query))
+    }
+    fn known_client_ids(&mut self) -> Result<Vec<ClientOrderId>, BrokerError> {
+        each!(self, b => b.known_client_ids())
     }
     fn place(&mut self, request: &OrderRequest) -> Result<Order, BrokerError> {
         each!(self, b => b.place(request))

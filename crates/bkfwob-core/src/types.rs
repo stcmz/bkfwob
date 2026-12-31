@@ -8,22 +8,38 @@
 use std::fmt;
 
 use jiff::Timestamp;
+use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 
+use crate::contract::Name;
 use crate::status::OrderStatus;
 
-/// What kind of security an instrument is. Equities only for now; the enum exists so adding
-/// options later is a new variant rather than a reinterpretation of every existing instrument.
+/// What kind of security an instrument is. Each has its own limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AssetKind {
     #[default]
     Stock,
+    Option,
+    Future,
+    Forex,
+}
+
+impl fmt::Display for AssetKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            AssetKind::Stock => "stock",
+            AssetKind::Option => "option",
+            AssetKind::Future => "future",
+            AssetKind::Forex => "forex",
+        })
+    }
 }
 
 /// A tradable security.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Instrument {
+    /// Its name, which identifies it: see [`crate::contract`].
     pub symbol: String,
     #[serde(default)]
     pub kind: AssetKind,
@@ -33,8 +49,26 @@ pub struct Instrument {
     /// Listing exchange, which IB needs to disambiguate symbols listed in more than one place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_exchange: Option<String>,
+    /// What its price is in. For forex, the second currency of the pair.
     #[serde(default = "default_currency")]
     pub currency: String,
+    /// What one unit is worth per 1.0 of price: 100 for a US stock option, 50 for ES.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub multiplier: f64,
+    /// The stock or index an option is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underlying: Option<String>,
+    /// The broker's own id for the contract, once looked up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conid: Option<i32>,
+}
+
+fn one() -> f64 {
+    1.0
+}
+
+fn is_one(v: &f64) -> bool {
+    *v == 1.0
 }
 
 fn default_exchange() -> String {
@@ -54,7 +88,63 @@ impl Instrument {
             exchange: default_exchange(),
             primary_exchange: None,
             currency: default_currency(),
+            multiplier: 1.0,
+            underlying: None,
+            conid: None,
         }
+    }
+
+    /// What `symbol` names. An option is given the usual multiplier of 100 and a future 1, until
+    /// the broker says what they really are.
+    pub fn parse(symbol: &str) -> Result<Self, String> {
+        let name = Name::parse(symbol).ok_or_else(|| {
+            format!(
+                "`{symbol}` is not a symbol: use AAPL, EUR.USD (forex), ES.202703 (future) or \
+                 AAPL270115C00200000 (option)"
+            )
+        })?;
+        let mut out = Self {
+            kind: name.kind(),
+            ..Self::stock(symbol)
+        };
+        match name {
+            Name::Stock(_) => {}
+            Name::Forex { quote, .. } => {
+                out.exchange = "IDEALPRO".into();
+                out.currency = quote;
+            }
+            Name::Future { exchange, .. } => out.exchange = exchange.unwrap_or_default(),
+            Name::Option { root, .. } => {
+                out.multiplier = 100.0;
+                out.underlying = Some(root);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn name(&self) -> Option<Name> {
+        Name::parse(&self.symbol)
+    }
+
+    /// The last trading day, for what has one.
+    pub fn expiry(&self) -> Option<Date> {
+        self.name()?.expiry()
+    }
+
+    /// Whether this is a call option.
+    pub fn is_call(&self) -> bool {
+        matches!(self.name(), Some(Name::Option { call: true, .. }))
+    }
+
+    /// The names a symbol list may use for it: its own, and its underlying or root.
+    pub fn is_listed_in(&self, list: &[String]) -> bool {
+        let root = match self.name() {
+            Some(Name::Future { root, .. } | Name::Option { root, .. }) => Some(root),
+            _ => None,
+        };
+        list.iter().any(|s| {
+            *s == self.symbol || Some(s) == root.as_ref() || Some(s) == self.underlying.as_ref()
+        })
     }
 }
 
@@ -97,7 +187,7 @@ impl fmt::Display for Side {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "unit", content = "value", rename_all = "lowercase")]
 pub enum Qty {
-    /// This many shares.
+    /// This many shares, contracts, or units of a pair's base currency.
     Shares(f64),
     /// This much cash value, sized by the broker at execution. Only for adapters that declare
     /// [`crate::broker::Capabilities::notional`].
@@ -409,6 +499,7 @@ pub struct Fill {
 pub struct Position {
     pub instrument: Instrument,
     pub qty: f64,
+    /// Per unit of price: an option bought at 4.10 costs 4.10 here, not 410.
     pub avg_cost: f64,
 }
 
@@ -466,6 +557,14 @@ impl Quote {
         touch
             .filter(|p| *p > 0.0)
             .or(self.last.filter(|p| *p > 0.0))
+    }
+
+    /// Halfway between bid and ask, when both are there.
+    pub fn mid(&self) -> Option<f64> {
+        match (self.bid, self.ask) {
+            (Some(bid), Some(ask)) if bid >= 0.0 && ask > 0.0 => Some((bid + ask) / 2.0),
+            _ => None,
+        }
     }
 }
 

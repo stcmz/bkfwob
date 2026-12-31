@@ -6,8 +6,8 @@
 //! can never be confused: `GTC` is a ticker, `gtc` is a time in force.
 //!
 //! ```text
-//! SYMBOL     AAPL, BRK.B                 upper case
-//! QTY        100 | 0.5 | usd:5000        shares, or cash value (notional)
+//! SYMBOL     AAPL, BRK.B, EUR.USD, ES.202703, AAPL270115C00200000      upper case
+//! QTY        100 | 0.5 | usd:5000        shares, contracts or base currency; or cash value
 //! KIND       mkt | lmt:P | stp:P | stp-lmt:STOP,LIMIT | trail:AMOUNT | trail:PCT%
 //! TIF        day | gtc | ioc
 //! SESSION    rth | eth
@@ -17,16 +17,15 @@
 //! Each classifier returns `None` for a token that is not its kind, and `Some(Err)` for one that
 //! is its kind but malformed — so `lmt:abc` reports a bad limit price rather than "unknown token".
 
+use crate::contract::Name;
 use crate::types::{Instrument, OrderKind, OrderSpec, Qty, Session, Side, Tif, Trail};
 
 pub type TokenResult<T> = Option<Result<T, String>>;
 
-/// `AAPL`, `BRK.B`, `BF-B`: starts with an upper-case letter, then upper case, digits, `.` or `-`.
+/// Whether `token` names an instrument: `AAPL`, `BRK.B`, `EUR.USD`, `ES.202703`,
+/// `AAPL270115C00200000` (see [`crate::contract`]).
 pub fn is_symbol(token: &str) -> bool {
-    let mut chars = token.chars();
-    matches!(chars.next(), Some(c) if c.is_ascii_uppercase())
-        && token.len() <= 12
-        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '.' || c == '-')
+    Name::parse(token).is_some()
 }
 
 fn positive(text: &str, what: &str) -> Result<f64, String> {
@@ -138,6 +137,10 @@ impl OrderTokens {
     /// Claims `token` if it describes part of an order. `Ok(false)` leaves it for the caller —
     /// the CLI has its own tokens (broker, mode, format) in the same position list.
     pub fn accept(&mut self, token: &str) -> Result<bool, String> {
+        // Before the quantity: a future's root may start with a digit (`6E.202703`).
+        if is_symbol(token) {
+            return fill(&mut self.symbol, token.to_string(), "symbol");
+        }
         if let Some(kind) = parse_kind(token) {
             return fill(&mut self.kind, kind?, "order kind");
         }
@@ -152,9 +155,6 @@ impl OrderTokens {
         }
         if let Some(tag) = parse_tag(token) {
             return fill(&mut self.tag, tag?, "tag");
-        }
-        if is_symbol(token) {
-            return fill(&mut self.symbol, token.to_string(), "symbol");
         }
         Ok(false)
     }
@@ -179,7 +179,7 @@ impl OrderTokens {
             .qty
             .ok_or("no quantity given, e.g. `100` or `usd:5000`")?;
         Ok(OrderSpec {
-            instrument: Instrument::stock(symbol),
+            instrument: Instrument::parse(&symbol)?,
             side,
             qty,
             kind: self.kind.unwrap_or(OrderKind::Market),
@@ -196,7 +196,7 @@ mod tests {
 
     #[test]
     fn symbols_are_upper_case_and_keywords_are_not() {
-        for ok in ["AAPL", "BRK.B", "BF-B", "X", "GTC"] {
+        for ok in ["AAPL", "BRK.B", "BF-B", "X", "GTC", "6E.202703"] {
             assert!(is_symbol(ok), "{ok}");
         }
         for not in ["aapl", "gtc", "1AB", "", "A B", "AAPL!"] {

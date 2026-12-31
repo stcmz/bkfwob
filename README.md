@@ -4,9 +4,8 @@ Broker integration layer for the fwob toolchain. [mdfwob](https://github.com/stc
 market data, [qtfwob](https://github.com/stcmz/qtfwob) owns research and backtesting; bkfwob owns
 the account: positions, orders, fills, and the guardrails around sending them.
 
-**Status: under construction.** The core, the guardrails and the CLI work against the built-in
-`fake` broker and, read-only so far, against IB paper; placing through IB awaits a paper gateway
-with the API read-only setting off.
+It trades stocks, options, futures and forex through Interactive Brokers, tested against a paper
+account, and has a built-in `fake` broker for trying things out.
 
 ## What happens when you send an order
 
@@ -32,6 +31,8 @@ lower case.
 ```text
 bkfwob status                              connection, mode, halt, today's usage
 bkfwob account | positions | quote AAPL
+bkfwob contract ES.202703                  exchange, multiplier, tick, hours, last trading day
+bkfwob chain AAPL [2027-01-15] [strikes:180..220]    expiries, or quotes and greeks
 bkfwob buy AAPL 10 lmt:185.50 gtc          mkt | lmt:P | stp:P | stp-lmt:S,L | trail:A | trail:P%
 bkfwob sell AAPL usd:2000 preview          show the guardrail verdict, send nothing
 bkfwob orders [open|done|all] [AAPL] [2026-10-01..]
@@ -48,6 +49,33 @@ Common tokens: a broker (`ibkr`, `fake`), a mode (`paper`, `live`), a format (`t
 `md`, `jsonl`), and an optional `CONFIG.toml` as the first argument. Orders default to `day`
 and regular hours (`rth`); extended hours must be asked for with `eth`.
 
+## Options, futures and forex
+
+| Kind | Symbol | Quantity |
+|---|---|---|
+| Stock | `AAPL`, `BRK.B` | shares |
+| Option | `AAPL270115C00200000`: root, expiry YYMMDD, `C` or `P`, strike x 1000 | contracts |
+| Future | `ES.202703` (contract month) or `ES.20270319` (last trading day); `@CME` picks an exchange | contracts |
+| Forex | `EUR.USD` | units of the first currency |
+
+The root of a future is its trading class: `6E`, not `EUR`; `SIL` for the small silver contract. A
+month is looked up once and the order, the position and the journal then carry the exact date.
+A contract's own hours, tick and multiplier apply; an order's value is price x quantity x
+multiplier in the account's currency.
+
+Each kind has its own limits (`[limits.option]`, `[limits.future]`, `[limits.forex]`), and:
+
+- **Options** take limit orders only, within 20% of the middle of bid and ask. A sale must close a
+  holding or be a call covered by shares, and shares covering a sold call cannot be sold from under
+  it. `allow_naked_options` lifts that, valuing a naked sale at its strike.
+- **Futures** are off until their caps are set: one ES is worth 50 times its price.
+- Nothing is opened on a contract's last trading day, and `positions` notes what expires within two
+  days. A position that leaves the account by expiring is not treated as a mismatch.
+- `flatten` closes futures and forex at any hour they trade; stocks and options wait for regular
+  hours.
+
+Combos and futures options are not supported.
+
 ## MCP
 
 `bkfwob mcp` serves the account to an LLM agent over stdio:
@@ -56,7 +84,8 @@ and regular hours (`rth`); extended hours must be asked for with `eth`.
 { "mcpServers": { "bkfwob": { "command": "bkfwob", "args": ["mcp"] } } }
 ```
 
-Read tools (`status`, `limits`, `account`, `positions`, `orders`, `fills`, `quote`) and write
+Read tools (`status`, `limits`, `account`, `positions`, `orders`, `fills`, `quote`, `contract`,
+`option_chain`) and write
 tools (`preview_order`, `place_order`, `modify_order`, `cancel_order`, `cancel_all`, `halt`),
 all prefixed `bkfwob_`. Orders are previewed first: a preview that passes the guardrails returns
 a single-use token, valid 60 seconds, and `place_order` takes only that token, so the agent
@@ -107,8 +136,8 @@ The opt-in paper suite: `BKFWOB_IBKR_PAPER=1 cargo test -p bkfwob --test ibkr_pa
 ## Development
 
 CI (`.github/workflows/ci.yml`) runs rustfmt, clippy, a build with the optional `ibkr` and `mcp`
-features off, the tests on Linux (a release tests every platform), and a check on Rust 1.88, the minimum
-supported version. Enable the rustfmt pre-commit hook per clone with
+features off, the tests on Linux (a release tests every platform), and a check on Rust 1.88, the
+minimum supported version. Enable the rustfmt pre-commit hook per clone with
 `git config core.hooksPath .githooks`.
 
 ## Release
@@ -124,7 +153,7 @@ The accepted levels are `major`, `minor`, and `patch`. The script updates
 `Cargo.toml` (and the `bkfwob-core` requirement in `crates/bkfwob/Cargo.toml`) and
 `Cargo.lock`, runs formatting, clippy, tests, and the release build, then atomically pushes
 the release commit and annotated `vX.Y.Z` tag. The tag triggers
-`.github/workflows/release.yml`: it validates the tag against the package version, builds
+`.github/workflows/release.yml`: it validates the tag against the package version, tests and builds
 Linux, Windows and macOS (Intel and Apple Silicon) archives with SHA-256 checksums, publishes
 `bkfwob-core` then `bkfwob` to crates.io, and creates the GitHub release.
 

@@ -65,6 +65,9 @@ pub enum Entry {
     Positions {
         positions: Vec<Position>,
         exec_ids: Vec<String>,
+        /// Whether options, futures and forex were counted too; before 0.3 they were not.
+        #[serde(default)]
+        every_kind: bool,
     },
     Halt {
         reason: String,

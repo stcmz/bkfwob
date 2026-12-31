@@ -7,7 +7,8 @@ use std::io::Write;
 
 use anyhow::Result;
 use bkfwob_core::clock::EXCHANGE_TZ;
-use bkfwob_core::types::{Account, Fill, Order, Position, Quote};
+use bkfwob_core::contract::{ContractTerms, Name, OptionChain, Span};
+use bkfwob_core::types::{Account, AssetKind, Fill, Order, Position, Quote};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use serde::Serialize;
@@ -154,6 +155,12 @@ pub fn num(v: f64) -> String {
     }
 }
 
+/// To at most `places` decimals, without trailing zeros.
+pub fn round(v: f64, places: i32) -> String {
+    let scale = 10f64.powi(places);
+    num((v * scale).round() / scale)
+}
+
 pub fn money(v: f64) -> String {
     format!("{v:.2}")
 }
@@ -191,8 +198,12 @@ pub fn positions(list: &[Position]) -> Rows {
             vec![
                 p.instrument.symbol.clone(),
                 num(p.qty),
-                money(p.avg_cost),
-                money(p.qty * p.avg_cost),
+                match p.instrument.kind {
+                    AssetKind::Stock => money(p.avg_cost),
+                    // Pairs and contracts are priced to more than a cent.
+                    _ => round(p.avg_cost, 6),
+                },
+                money(p.qty * p.avg_cost * p.instrument.multiplier),
             ],
             p,
         );
@@ -281,6 +292,100 @@ pub fn quotes(list: &[Quote]) -> Rows {
                 q.time.map(time).unwrap_or_default(),
             ],
             q,
+        );
+    }
+    rows
+}
+
+pub fn contract(t: &ContractTerms) -> Rows {
+    let i = &t.instrument;
+    let hours = |spans: &[Span]| {
+        if spans.is_empty() {
+            return "unknown".to_string();
+        }
+        // The next two sessions say what a person wants to know; jsonl has them all.
+        spans
+            .iter()
+            .filter(|s| s.to > Timestamp::now())
+            .take(2)
+            .map(|s| format!("{}..{}", time(s.from), time(s.to)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut pairs = vec![
+        ("symbol", i.symbol.clone()),
+        ("kind", i.kind.to_string()),
+        ("name", t.description.clone()),
+        ("exchange", i.exchange.clone()),
+        ("currency", i.currency.clone()),
+        ("multiplier", num(i.multiplier)),
+        (
+            "tick",
+            if t.ticks.is_empty() {
+                "unknown".into()
+            } else {
+                t.ticks
+                    .iter()
+                    .map(|b| {
+                        if b.from > 0.0 {
+                            format!("{} from {}", round(b.step, 8), num(b.from))
+                        } else {
+                            round(b.step, 8)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            },
+        ),
+    ];
+    if let Some(underlying) = &i.underlying {
+        pairs.push(("underlying", underlying.clone()));
+    }
+    if let Some(day) = t.last_trade_date {
+        pairs.push(("last trading day", day.to_string()));
+    }
+    pairs.push(("regular hours", hours(&t.regular_hours)));
+    pairs.push(("trading hours", hours(&t.trading_hours)));
+    record(pairs, t)
+}
+
+/// The expiries of a chain, or the options of the one asked for.
+pub fn chain(c: &OptionChain) -> Rows {
+    if c.options.is_empty() {
+        let mut rows = Rows::new(&["expiry"]);
+        for day in &c.expiries {
+            rows.push(
+                vec![day.to_string()],
+                serde_json::json!({"underlying": c.underlying, "expiry": day}),
+            );
+        }
+        return rows;
+    }
+    let mut rows = Rows::new(&[
+        "symbol", "strike", "right", "bid", "ask", "last", "iv", "delta", "gamma", "theta", "vega",
+    ]);
+    let short = |v: Option<f64>| v.map(|v| round(v, 4)).unwrap_or_default();
+    for o in &c.options {
+        let i = &o.quote.instrument;
+        let strike = match i.name() {
+            Some(Name::Option { strike, .. }) => num(strike),
+            _ => String::new(),
+        };
+        rows.push(
+            vec![
+                i.symbol.clone(),
+                strike,
+                if i.is_call() { "call" } else { "put" }.into(),
+                opt(o.quote.bid),
+                opt(o.quote.ask),
+                opt(o.quote.last),
+                short(o.implied_volatility),
+                short(o.delta),
+                short(o.gamma),
+                short(o.theta),
+                short(o.vega),
+            ],
+            o,
         );
     }
     rows

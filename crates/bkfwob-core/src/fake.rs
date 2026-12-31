@@ -19,10 +19,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::broker::{Broker, BrokerError, BrokerEvent, Capabilities};
 use crate::clock::SharedClock;
+use crate::contract::{ContractTerms, Name, TickBand};
 use crate::status::OrderStatus;
 use crate::types::{
-    Account, ClientOrderId, Fill, Instrument, Mode, Order, OrderKind, OrderRequest, OrderSpec,
-    Position, Qty, Quote,
+    Account, AssetKind, ClientOrderId, Fill, Instrument, Mode, Order, OrderKind, OrderRequest,
+    OrderSpec, Position, Qty, Quote,
 };
 
 /// A behavior queued for the next broker call that can take it.
@@ -115,7 +116,7 @@ impl FakeBroker {
 
     pub fn set_quote(&mut self, symbol: &str, bid: f64, ask: f64) {
         let quote = Quote {
-            instrument: Instrument::stock(symbol),
+            instrument: named(symbol),
             bid: Some(bid),
             ask: Some(ask),
             last: Some((bid + ask) / 2.0),
@@ -129,7 +130,7 @@ impl FakeBroker {
         self.state.positions.insert(
             symbol.into(),
             Position {
-                instrument: Instrument::stock(symbol),
+                instrument: named(symbol),
                 qty,
                 avg_cost,
             },
@@ -219,7 +220,7 @@ impl FakeBroker {
 
     fn book_fill(&mut self, fill: &Fill) {
         let signed = fill.side.sign() * fill.qty;
-        self.state.cash -= signed * fill.price;
+        self.state.cash -= signed * fill.price * fill.instrument.multiplier;
         let position = self
             .state
             .positions
@@ -248,11 +249,16 @@ impl FakeBroker {
             .symbol
             .bytes()
             .fold(17u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64));
-        let mid = 20.0 + (hash % 48_000) as f64 / 100.0;
+        let (mid, half) = match instrument.kind {
+            AssetKind::Stock => (20.0 + (hash % 48_000) as f64 / 100.0, 0.01),
+            AssetKind::Option => (1.0 + (hash % 400) as f64 / 100.0, 0.05),
+            AssetKind::Future => (1_000.0 + (hash % 4_000) as f64, 0.25),
+            AssetKind::Forex => (1.0 + (hash % 1_000) as f64 / 10_000.0, 0.0001),
+        };
         Quote {
             instrument: instrument.clone(),
-            bid: Some(mid - 0.01),
-            ask: Some(mid + 0.01),
+            bid: Some(mid - half),
+            ask: Some(mid + half),
             last: Some(mid),
             time: Some(self.clock.now()),
         }
@@ -301,6 +307,10 @@ impl FakeBroker {
     }
 }
 
+fn named(symbol: &str) -> Instrument {
+    Instrument::parse(symbol).unwrap_or_else(|_| Instrument::stock(symbol))
+}
+
 impl Broker for FakeBroker {
     fn name(&self) -> &str {
         "fake"
@@ -323,7 +333,7 @@ impl Broker for FakeBroker {
                     .get(&p.instrument.symbol)
                     .and_then(|q| q.last)
                     .unwrap_or(p.avg_cost);
-                p.qty * mark
+                p.qty * mark * p.instrument.multiplier
             })
             .fold(0.0, |a, b| a + b);
         Ok(Account {
@@ -374,6 +384,34 @@ impl Broker for FakeBroker {
             Some(q) => q.clone(),
             None => self.synthetic_quote(instrument),
         })
+    }
+
+    /// Every future expires on the third Friday, is worth 50 a point and moves in quarters.
+    fn contract(&mut self, instrument: &Instrument) -> Result<ContractTerms, BrokerError> {
+        self.check_connection()?;
+        let mut terms = ContractTerms::plain(instrument.clone());
+        let step = match instrument.name() {
+            Some(Name::Future { root, expiry, .. }) => {
+                let i = &mut terms.instrument;
+                if expiry.len() == 6 {
+                    let first = format!("{}-{}-01", &expiry[..4], &expiry[4..])
+                        .parse::<jiff::civil::Date>()
+                        .map_err(|e| BrokerError::Rejected(e.to_string()))?;
+                    let third = first
+                        .nth_weekday_of_month(3, jiff::civil::Weekday::Friday)
+                        .map_err(|e| BrokerError::Rejected(e.to_string()))?;
+                    i.symbol = format!("{root}.{}", third.strftime("%Y%m%d"));
+                }
+                i.exchange = "FAKE".into();
+                i.multiplier = 50.0;
+                terms.last_trade_date = i.expiry();
+                0.25
+            }
+            Some(Name::Forex { .. }) => 0.00005,
+            _ => 0.01,
+        };
+        terms.ticks = vec![TickBand { from: 0.0, step }];
+        Ok(terms)
     }
 
     fn place(&mut self, request: &OrderRequest) -> Result<Order, BrokerError> {

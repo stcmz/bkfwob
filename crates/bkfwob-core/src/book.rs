@@ -16,7 +16,7 @@ use jiff::{SignedDuration, Timestamp};
 use crate::clock::exchange_date;
 use crate::journal::{Entry, Record};
 use crate::status::OrderStatus;
-use crate::types::{ClientOrderId, Fill, Order, Position};
+use crate::types::{AssetKind, ClientOrderId, Fill, Order, Position};
 
 /// One of our orders, with what we know about how it was sent.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,7 +37,17 @@ pub struct OrderBook {
     /// Times of every send and modify, for the rate limit.
     submissions: Vec<Timestamp>,
     /// The last reconciled positions and the executions they include.
-    baseline: Option<(Vec<Position>, HashSet<String>)>,
+    baseline: Option<Baseline>,
+}
+
+/// Positions as last reconciled.
+#[derive(Debug, Clone)]
+pub struct Baseline {
+    pub positions: Vec<Position>,
+    /// The executions they include.
+    pub exec_ids: HashSet<String>,
+    /// Whether they cover more than stocks.
+    pub every_kind: bool,
 }
 
 impl OrderBook {
@@ -94,8 +104,13 @@ impl OrderBook {
             Entry::Positions {
                 positions,
                 exec_ids,
+                every_kind,
             } => {
-                self.baseline = Some((positions.clone(), exec_ids.iter().cloned().collect()));
+                self.baseline = Some(Baseline {
+                    positions: positions.clone(),
+                    exec_ids: exec_ids.iter().cloned().collect(),
+                    every_kind: *every_kind,
+                });
                 None
             }
             _ => None,
@@ -222,7 +237,7 @@ impl OrderBook {
         self.exec_ids.contains(exec_id)
     }
 
-    pub fn baseline(&self) -> Option<&(Vec<Position>, HashSet<String>)> {
+    pub fn baseline(&self) -> Option<&Baseline> {
         self.baseline.as_ref()
     }
 
@@ -232,13 +247,15 @@ impl OrderBook {
         self.submissions.iter().filter(|t| **t > since).count()
     }
 
-    /// Notional charged to `now`'s exchange date: every order sent that day, except those the
-    /// broker refused or never received, at the largest size it was ever asked to be.
-    pub fn notional_today(&self, now: Timestamp) -> f64 {
+    /// Notional charged to `now`'s exchange date for one kind of instrument: every order sent that
+    /// day, except those the broker refused or never received, at the largest size it was ever
+    /// asked to be.
+    pub fn notional_today(&self, now: Timestamp, kind: AssetKind) -> f64 {
         let today = exchange_date(now);
         self.orders
             .values()
             .filter(|t| exchange_date(t.sent_at) == today)
+            .filter(|t| t.order.spec.instrument.kind == kind)
             .filter(|t| {
                 !matches!(
                     t.order.status,
@@ -431,7 +448,7 @@ mod tests {
                 est_notional: 800.0,
             },
         ));
-        assert_eq!(book.notional_today(t(10)), 800.0);
+        assert_eq!(book.notional_today(t(10), AssetKind::Stock), 800.0);
         assert_eq!(
             book.submissions_within(t(10), SignedDuration::from_secs(60)),
             3
