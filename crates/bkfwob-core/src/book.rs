@@ -256,7 +256,7 @@ fn vwap(fills: &[Fill], id: &ClientOrderId) -> Option<f64> {
         .iter()
         .filter(|f| f.client_id == *id)
         .fold((0.0, 0.0), |(q, v), f| (q + f.qty, v + f.qty * f.price));
-    (qty > 0.0).then(|| value / qty)
+    (qty > 0.0).then_some(value / qty)
 }
 
 #[cfg(test)]
