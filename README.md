@@ -117,7 +117,7 @@ From a clean `main` branch that exactly matches `origin/main`, bump, validate,
 commit, tag, and push a release with:
 
 ```powershell
-.scriptselease.ps1 patch
+.\scripts\release.ps1 patch
 ```
 
 The accepted levels are `major`, `minor`, and `patch`. The script updates
