@@ -23,6 +23,8 @@ bkfwob-core = { version = "0.2.0", path = "../bkfwob-core" }
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
 ibapi = { version = "6.3", optional = true, default-features = false, features = ["sync"] }
+# Named pipes and Unix sockets, how other bkfwob processes reach `bkfwob serve`.
+interprocess = "2.4"
 jiff = "1.1"
 # Same range and features as mdfwob. rmcp's dependency graph sits on this workspace's 1.88 floor:
 # the lock holds uuid at 1.23.4 because 1.27 needs 1.89. The `Rust 1.88` CI job checks the
@@ -34,11 +36,17 @@ rmcp = { version = "3.1", optional = true, default-features = false, features = 
 ] }
 schemars = { version = "1", optional = true }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# An order must come out of `bkfwob serve`'s wire with exactly the price it went in with.
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 toml = "1.1"
 tokio = { version = "1", optional = true, features = ["rt-multi-thread", "io-std", "macros"] }
 # ibapi 6 takes an execution filter's start as a `time` instant; only the IB adapter uses it.
 time = { version = "0.3", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+widestring = "1"
+# Keeps `serve start` from handing its own output pipe to the background process.
+windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
 
 [dev-dependencies]
 tempfile = "3"

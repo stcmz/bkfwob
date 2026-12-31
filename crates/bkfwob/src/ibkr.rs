@@ -731,17 +731,41 @@ fn random_client_id() -> i32 {
     ANY_CLIENT_ID.start + i32::try_from(random % span).unwrap_or(0)
 }
 
+/// A clone shares the connection.
+#[derive(Clone)]
 pub struct IbkrBroker {
     client: Arc<Client>,
     account: String,
     mode: Mode,
     timeout: Duration,
-    events: Receiver<BrokerEvent>,
+    events: Arc<Mutex<Receiver<BrokerEvent>>>,
     /// Execution id -> commission, filled in by the event thread as reports arrive.
     commissions: Arc<Mutex<HashMap<String, f64>>>,
     /// Contracts looked up, by every name they were asked for, and the day they were: hours
     /// cover about a week and a last trading day comes closer.
-    contracts: HashMap<String, (jiff::civil::Date, ContractTerms)>,
+    contracts: Arc<Mutex<HashMap<String, (jiff::civil::Date, ContractTerms)>>>,
+    listing: Listing,
+    _connection: Arc<Connection>,
+}
+
+/// Held while reading a list IB sends without saying which request it answers. Threads that share
+/// a connection would otherwise read parts of each other's.
+type Listing = Arc<Mutex<()>>;
+
+fn hold(listing: &Listing) -> std::sync::MutexGuard<'_, ()> {
+    listing
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Hangs up when the last user of the connection is gone. The event threads hold the client too
+/// and wait on it, so it would never be dropped by itself, and its client id never freed.
+struct Connection(Arc<Client>);
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.0.disconnect();
+    }
 }
 
 impl IbkrBroker {
@@ -768,6 +792,12 @@ impl IbkrBroker {
             match Client::connect(&address, id) {
                 Ok(client) => break client,
                 Err(ibapi::Error::ClientIdInUse { .. }) if tries > 0 => {}
+                Err(ibapi::Error::ClientIdInUse { .. }) => {
+                    return Err(BrokerError::Disconnected(format!(
+                        "IB client id {id} is taken, probably by another bkfwob command or MCP \
+                         server; it is free again once that ends"
+                    )));
+                }
                 Err(e) => {
                     return Err(BrokerError::Disconnected(format!(
                         "cannot reach IB Gateway/TWS at {address} (client id {id}): {e}"
@@ -793,6 +823,8 @@ impl IbkrBroker {
             }
         };
         let client = Arc::new(client);
+        let connection = Arc::new(Connection(client.clone()));
+        let listing = Listing::default();
         let commissions = Arc::new(Mutex::new(HashMap::new()));
         let (sender, events) = mpsc::channel();
         if watch {
@@ -802,6 +834,7 @@ impl IbkrBroker {
                 Duration::from_secs(config.timeout_secs.max(1)),
                 sender.clone(),
                 commissions.clone(),
+                listing.clone(),
             )?)?;
         }
         spawn_event_thread(client.clone(), account.clone(), sender, commissions.clone())?;
@@ -810,10 +843,16 @@ impl IbkrBroker {
             client,
             account,
             timeout: Duration::from_secs(config.timeout_secs.max(1)),
-            events,
+            events: Arc::new(Mutex::new(events)),
             commissions,
-            contracts: HashMap::new(),
+            contracts: Arc::default(),
+            listing,
+            _connection: connection,
         })
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.client.is_connected()
     }
 
     fn now() -> Timestamp {
@@ -825,6 +864,7 @@ impl IbkrBroker {
     fn open_order_data(
         &self,
     ) -> Result<Vec<(OrderData, Option<ibapi::orders::OrderStatus>)>, BrokerError> {
+        let _held = hold(&self.listing);
         let subscription = self
             .client
             .all_open_orders()
@@ -833,7 +873,7 @@ impl IbkrBroker {
     }
 
     fn completed_order_data(&self) -> Result<Vec<CompletedOrder>, BrokerError> {
-        completed_orders(&self.client, self.timeout)
+        completed_orders(&self.client, &self.listing, self.timeout)
     }
 
     /// The contracts matching `query`; none is not an error.
@@ -848,7 +888,8 @@ impl IbkrBroker {
 
     fn look_up(&mut self, asked: &Instrument) -> Result<ContractTerms, BrokerError> {
         let today = exchange_date(Self::now());
-        if let Some((day, terms)) = self.contracts.get(&asked.symbol)
+        if let Ok(known) = self.contracts.lock()
+            && let Some((day, terms)) = known.get(&asked.symbol)
             && *day == today
         {
             return Ok(terms.clone());
@@ -898,8 +939,10 @@ impl IbkrBroker {
             .and_then(|id| self.client.market_rule(id).ok());
         let terms = map::terms(details, rule.as_ref())
             .ok_or_else(|| BrokerError::Unsupported(format!("trading {asked}")))?;
-        for name in [&asked.symbol, &terms.instrument.symbol] {
-            self.contracts.insert(name.clone(), (today, terms.clone()));
+        if let Ok(mut known) = self.contracts.lock() {
+            for name in [&asked.symbol, &terms.instrument.symbol] {
+                known.insert(name.clone(), (today, terms.clone()));
+            }
         }
         Ok(terms)
     }
@@ -1165,6 +1208,7 @@ struct Watcher {
     timeout: Duration,
     sender: Sender<BrokerEvent>,
     commissions: Arc<Mutex<HashMap<String, f64>>>,
+    listing: Listing,
     since: Timestamp,
     /// Executions already reported, or older than the watch.
     seen: HashSet<String>,
@@ -1183,8 +1227,10 @@ struct Watched {
 /// Reads a list of finished orders to its end.
 fn completed_orders(
     client: &Client,
+    listing: &Listing,
     timeout: Duration,
 ) -> Result<Vec<CompletedOrder>, BrokerError> {
+    let _held = hold(listing);
     let subscription = client
         .completed_orders(ApiOnly::No)
         .map_err(|e| classify(e, false))?;
@@ -1211,6 +1257,7 @@ impl Watcher {
         timeout: Duration,
         sender: Sender<BrokerEvent>,
         commissions: Arc<Mutex<HashMap<String, f64>>>,
+        listing: Listing,
     ) -> Result<Self, BrokerError> {
         let since = Timestamp::now()
             .checked_sub(jiff::SignedDuration::from_hours(24))
@@ -1225,6 +1272,7 @@ impl Watcher {
             timeout,
             sender,
             commissions,
+            listing,
             since,
             seen,
             orders: HashMap::new(),
@@ -1267,7 +1315,17 @@ impl Watcher {
         if self.check_master().is_err() {
             return;
         }
+        // Said once per outage. That it is over is for the event thread to say.
+        let mut said = false;
         while self.follow().is_ok() {
+            let up = self.client.is_connected();
+            if !up && !said {
+                let reason = "lost the connection to IB; reconnecting".into();
+                if self.send(BrokerEvent::Disconnected { reason }).is_err() {
+                    return;
+                }
+            }
+            said = !up;
             std::thread::sleep(Duration::from_secs(1));
         }
     }
@@ -1276,8 +1334,7 @@ impl Watcher {
     fn follow(&mut self) -> Result<(), Closed> {
         let client = self.client.clone();
         let Ok(stream) = client.auto_open_orders(AutoBind::No) else {
-            // Reported by the event thread, which watches the same connection.
-            return self.notice("cannot follow other clients' orders; retrying".into());
+            return Ok(());
         };
         self.list();
         let mut polled = Instant::now();
@@ -1306,8 +1363,9 @@ impl Watcher {
 
     /// Asks for the open orders. The reply reaches the stream too, which is where it is read.
     fn list(&self) {
-        if let Ok(listing) = self.client.all_open_orders() {
-            listing.timeout_iter(self.timeout).for_each(drop);
+        let _held = hold(&self.listing);
+        if let Ok(orders) = self.client.all_open_orders() {
+            orders.timeout_iter(self.timeout).for_each(drop);
         }
     }
 
@@ -1372,7 +1430,7 @@ impl Watcher {
         if !self.orders.values().any(live) {
             return Ok(());
         }
-        let Ok(done) = completed_orders(&self.client, self.timeout) else {
+        let Ok(done) = completed_orders(&self.client, &self.listing, self.timeout) else {
             return Ok(());
         };
         let now = Timestamp::now();
@@ -1581,6 +1639,8 @@ impl Broker for IbkrBroker {
     }
 
     fn positions(&mut self) -> Result<Vec<Position>, BrokerError> {
+        let held = self.listing.clone();
+        let held = hold(&held);
         let subscription = self.client.positions().map_err(|e| classify(e, false))?;
         let mut out = Vec::new();
         for item in subscription.timeout_iter(self.timeout) {
@@ -1607,6 +1667,7 @@ impl Broker for IbkrBroker {
             }
         }
         subscription.cancel();
+        drop(held);
         for position in &mut out {
             self.settle(&mut position.instrument);
             // IB's average cost of an option or future is for the whole contract.
@@ -1835,7 +1896,12 @@ impl Broker for IbkrBroker {
     }
 
     fn next_event(&mut self, timeout: Duration) -> Result<Option<BrokerEvent>, BrokerError> {
-        match self.events.recv_timeout(timeout) {
+        let received = self
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .recv_timeout(timeout);
+        match received {
             Ok(mut event) => {
                 match &mut event {
                     BrokerEvent::Order { order } => self.settle(&mut order.spec.instrument),

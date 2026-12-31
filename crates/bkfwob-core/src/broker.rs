@@ -14,7 +14,8 @@ use crate::types::{
 
 /// Why a broker call failed — classified by what it means for the order, because that decides
 /// what is safe to do next.
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum BrokerError {
     /// The broker refused the request. Definitive: for a `place`, no order exists.
     #[error("rejected by the broker: {0}")]

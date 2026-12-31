@@ -170,6 +170,31 @@ fn reading_and_halt_work_while_the_mcp_server_holds_the_client_id() {
 }
 
 #[test]
+#[ignore = "needs an IB paper gateway whose Master API client ID is 18; see the module docs"]
+fn commands_share_the_connection_of_serve() {
+    if !enabled() {
+        return;
+    }
+    let ib = Paper::new();
+    let started = ib.ok(&["serve", "start"]);
+    let result = std::panic::catch_unwind(|| {
+        assert!(started.contains("connected"), "{started}");
+        let placed = json(&ib.ok(&["buy", "AAPL", "1", "lmt:5", "gtc", "jsonl"]));
+        let id = placed["client_id"].as_str().unwrap().to_string();
+        assert!(ib.ok(&["orders", "jsonl"]).contains(&id));
+        ib.ok(&["modify", &id, "lmt:5.5"]);
+        ib.ok(&["cancel", &id]);
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        assert!(!ib.ok(&["orders", "jsonl"]).contains(&id));
+        // The id is held, so this shows the others did not connect by themselves.
+        assert!(!ib.run(&["reconcile", "--client-id", "17"]).status.success());
+    });
+    ib.run(&["cancel", "all"]);
+    ib.ok(&["serve", "stop"]);
+    result.unwrap();
+}
+
+#[test]
 #[ignore = "needs an IB paper gateway; see the module docs"]
 fn a_market_order_is_refused_when_the_quote_is_stale_or_missing() {
     if !enabled() {

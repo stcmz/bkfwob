@@ -16,6 +16,10 @@
 //! - **`--read-only` removes the write tools** from the listing altogether, rather than having them
 //!   refuse.
 //!
+//! The broker connection is not kept. With `bkfwob serve` running every call goes through it;
+//! without, the server connects by itself and lets go after half a minute of quiet, so that it does
+//! not keep the command line from trading.
+//!
 //! Parameters are named and typed (as in mdfwob's server), not the CLI's token grammar: a schema
 //! is something a model reads, a grammar something it guesses at.
 
@@ -24,8 +28,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use bkfwob_core::broker::{BrokerError, BrokerEvent};
 use bkfwob_core::contract::ChainQuery;
-use bkfwob_core::desk::{Desk, refusal_of};
+use bkfwob_core::desk::{Desk, broker_error_of, refusal_of};
+use bkfwob_core::guard::{LIVE_ENV, live_gate};
 use bkfwob_core::types::{
     AssetKind, ClientOrderId, Instrument, Mode, OrderChange, OrderKind, OrderSpec, Qty,
     Session as Hours, Side, Tif, Trail,
@@ -40,6 +46,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::serve::Ring;
 use crate::session::{Session, Target};
 
 /// Write tools, removed under `--read-only`.
@@ -53,6 +60,11 @@ const WRITE_TOOLS: &[&str] = &[
 ];
 
 const TOKEN_TTL: Duration = Duration::from_secs(60);
+
+/// How long a connection of our own is kept after the last call.
+const IDLE: Duration = Duration::from_secs(30);
+
+const MAX_WAIT_SECS: u64 = 60;
 
 const INSTRUCTIONS: &str = "\
 A brokerage account behind guardrails. Start with `bkfwob_status`: it says which broker and mode \
@@ -73,6 +85,9 @@ a refusal by splitting or resizing orders to slip under a limit — report it.
 
 An error saying an order's outcome is unknown means it may or may not exist at the broker; it is \
 never re-sent automatically. Check `bkfwob_orders` rather than placing it again.
+
+To follow an order, call `bkfwob_wait_events` in a loop, passing the last answer's `next` as \
+`since`: it returns as soon as an order changes or fills.
 
 `bkfwob_halt` stops all order entry for every process and cancels working orders. Only a person \
 can resume.";
@@ -338,6 +353,25 @@ pub(crate) struct HaltParams {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum EventKind {
+    Orders,
+    Fills,
+    Account,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct WaitParams {
+    /// The `next` of the previous answer. Omit to wait for what happens from now on.
+    pub since: Option<u64>,
+    /// Only these. Omit for all. Connection news always comes through.
+    #[serde(default)]
+    pub kinds: Vec<EventKind>,
+    /// How long to wait when nothing has happened yet: default 30, at most 60.
+    pub timeout_secs: Option<u64>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct Empty {}
 
@@ -378,14 +412,100 @@ impl Tokens {
     }
 }
 
+/// What a tool works with.
 struct Inner {
     session: Session,
     tokens: Tokens,
 }
 
+/// What is kept between calls.
+#[derive(Default)]
+struct Held {
+    session: Option<Session>,
+    opened: bool,
+    used: Option<Instant>,
+    tokens: Tokens,
+}
+
+impl Held {
+    /// The session at hand if it still works, else a new one. Folds in whatever the broker said
+    /// since the last call, so that every answer starts from a journaled, current book.
+    fn session(&mut self, target: &Target, events: &Ring) -> Result<Session> {
+        // A server started meanwhile needs the client id we hold.
+        let hand_over = !target.direct
+            && self.session.as_ref().is_some_and(|s| !s.is_served())
+            && crate::serve::hello(target)?.is_some();
+        if let Some(mut session) = self.session.take()
+            && !hand_over
+            && let Ok(news) = session.desk.drain()
+        {
+            news.into_iter().for_each(|e| events.push(e));
+            return Ok(session);
+        }
+        let mut session = target.open()?;
+        if std::mem::replace(&mut self.opened, true) {
+            events.push(BrokerEvent::Notice {
+                message: "connected to the broker again; what happened in between is not \
+                          listed here, see bkfwob_orders and bkfwob_fills"
+                    .into(),
+            });
+        }
+        session
+            .desk
+            .drain()?
+            .into_iter()
+            .for_each(|e| events.push(e));
+        Ok(session)
+    }
+
+    /// Lets go of a connection of our own that has been quiet for a while.
+    fn release(&mut self) {
+        let idle = self.used.is_none_or(|at| at.elapsed() >= IDLE);
+        if idle
+            && let Some(session) = self.session.take_if(|s| !s.is_served())
+            && let Err(e) = session.close()
+        {
+            eprintln!("bkfwob mcp: closing the connection: {e:#}");
+        }
+    }
+}
+
+/// Runs one tool's work with a working session.
+fn turn(
+    held: &Mutex<Held>,
+    events: &Ring,
+    target: &Target,
+    f: impl FnOnce(&mut Inner, &Target) -> Result<Value>,
+) -> Result<Value> {
+    let mut held = held
+        .lock()
+        .map_err(|_| anyhow::anyhow!("server state poisoned"))?;
+    let session = held.session(target, events)?;
+    let mut inner = Inner {
+        session,
+        tokens: std::mem::take(&mut held.tokens),
+    };
+    let result = f(&mut inner, target);
+    let saved = inner.session.save();
+    held.tokens = inner.tokens;
+    held.used = Some(Instant::now());
+    let lost = result
+        .as_ref()
+        .err()
+        .and_then(broker_error_of)
+        .is_some_and(|e| matches!(e, BrokerError::Disconnected(_)));
+    if !lost {
+        held.session = Some(inner.session);
+    }
+    let value = result?;
+    saved?;
+    Ok(value)
+}
+
 #[derive(Clone)]
 pub struct McpServer {
-    inner: Arc<Mutex<Inner>>,
+    held: Arc<Mutex<Held>>,
+    events: Arc<Ring>,
     target: Arc<Target>,
     read_only: bool,
     router: ToolRouter<Self>,
@@ -414,6 +534,16 @@ fn exact(desk: &mut Desk<crate::session::AnyBroker>, symbols: &[String]) -> Resu
     symbols.iter().map(|s| desk.exact_symbol(s)).collect()
 }
 
+fn is_wanted(kinds: &[EventKind], event: &BrokerEvent) -> bool {
+    let kind = match event {
+        BrokerEvent::Order { .. } => EventKind::Orders,
+        BrokerEvent::Fill { .. } => EventKind::Fills,
+        BrokerEvent::Account { .. } => EventKind::Account,
+        _ => return true,
+    };
+    kinds.is_empty() || kinds.contains(&kind)
+}
+
 fn symbol_filter(symbols: &[String], symbol: &str) -> bool {
     symbols.is_empty() || symbols.iter().any(|s| s == symbol)
 }
@@ -423,19 +553,8 @@ impl McpServer {
     where
         F: FnOnce(&mut Inner, &Target) -> Result<Value> + Send + 'static,
     {
-        let inner = self.inner.clone();
-        let target = self.target.clone();
-        move || {
-            let mut guard = inner
-                .lock()
-                .map_err(|_| anyhow::anyhow!("server state poisoned"))?;
-            // Fold in whatever the broker said since the last call, so every answer starts from
-            // a journaled, current book.
-            guard.session.desk.drain()?;
-            let result = f(&mut guard, &target);
-            guard.session.save()?;
-            result
-        }
+        let (held, events, target) = (self.held.clone(), self.events.clone(), self.target.clone());
+        move || turn(&held, &events, &target, f)
     }
 }
 
@@ -736,6 +855,51 @@ impl McpServer {
         .await
     }
 
+    #[tool(
+        description = "Wait until an order changes or fills, up to `timeout_secs`, and return what \
+                       happened. Pass the answer's `next` as `since` to miss nothing. `missed` means \
+                       older events are gone; look at bkfwob_orders. With `all_orders` false, only \
+                       orders placed through this server are reported (`bkfwob serve` lifts that)."
+    )]
+    async fn bkfwob_wait_events(
+        &self,
+        Parameters(p): Parameters<WaitParams>,
+    ) -> Result<CallToolResult, String> {
+        let (held, events, target) = (self.held.clone(), self.events.clone(), self.target.clone());
+        blocking(move || {
+            let wait = p.timeout_secs.unwrap_or(30).min(MAX_WAIT_SECS);
+            let deadline = Instant::now() + Duration::from_secs(wait);
+            let mut after = p.since.unwrap_or_else(|| events.last());
+            loop {
+                let served = turn(&held, &events, &target, |inner, _| {
+                    Ok(json!(inner.session.is_served()))
+                })?;
+                let batch = events.read(after, Duration::ZERO);
+                after = batch.last;
+                let found: Vec<Value> = batch
+                    .events
+                    .iter()
+                    .filter(|(_, event)| is_wanted(&p.kinds, event))
+                    .map(|(number, event)| {
+                        let mut out = serde_json::to_value(event)?;
+                        out["seq"] = json!(number);
+                        Ok(out)
+                    })
+                    .collect::<Result<_>>()?;
+                if !found.is_empty() || batch.missed || Instant::now() >= deadline {
+                    return Ok(json!({
+                        "events": found,
+                        "next": after,
+                        "missed": batch.missed,
+                        "all_orders": served,
+                    }));
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        })
+        .await
+    }
+
     #[tool(description = "Cancel one working order by its client id. Allowed while halted.")]
     async fn bkfwob_cancel_order(
         &self,
@@ -800,21 +964,54 @@ impl ServerHandler for McpServer {
 }
 
 /// Starts the server for `target`, after the checks the CLI would make plus the MCP-specific one.
-pub fn serve(target: Target, read_only: bool) -> Result<()> {
+pub fn serve(mut target: Target, read_only: bool) -> Result<()> {
     if target.mode == Mode::Live && !target.config.mcp.allow_live {
         bail!(
             "refusing to serve a live account over MCP: set `[mcp] allow_live = true` in the \
              config if an agent should be able to reach real money"
         );
     }
-    let session = target.open()?;
+    live_gate(target.mode, std::env::var(LIVE_ENV).ok().as_deref()).map_err(anyhow::Error::msg)?;
+    // Without orders to place or change, any client id will do, and 17 stays free.
+    target.any_client_id = read_only && !target.direct;
+    let mut held = Held::default();
+    let account = match target.open() {
+        Ok(session) => {
+            let through = if session.is_served() {
+                " through `bkfwob serve`"
+            } else {
+                ""
+            };
+            let account = format!("account {}{through}", session.account.id);
+            held.session = Some(session);
+            held.opened = true;
+            held.used = Some(Instant::now());
+            account
+        }
+        // Gateway may be down for its daily restart; each call tries again.
+        Err(e) if matches!(broker_error_of(&e), Some(BrokerError::Disconnected(_))) => {
+            format!("(not connected yet: {e:#})")
+        }
+        Err(e) => return Err(e),
+    };
     eprintln!(
-        "bkfwob mcp: {} {} account {}{}; serving on stdio",
+        "bkfwob mcp: {} {} {account}{}; serving on stdio",
         target.kind,
         target.mode,
-        session.account.id,
         if read_only { " (read-only)" } else { "" }
     );
+    let held = Arc::new(Mutex::new(held));
+    let idle = held.clone();
+    std::thread::Builder::new()
+        .name("idle".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(5));
+                if let Ok(mut held) = idle.lock() {
+                    held.release();
+                }
+            }
+        })?;
     let mut router = McpServer::tool_router();
     if read_only {
         for name in WRITE_TOOLS {
@@ -822,10 +1019,8 @@ pub fn serve(target: Target, read_only: bool) -> Result<()> {
         }
     }
     let server = McpServer {
-        inner: Arc::new(Mutex::new(Inner {
-            session,
-            tokens: Tokens::default(),
-        })),
+        held,
+        events: Arc::default(),
         target: Arc::new(target),
         read_only,
         router,
@@ -935,6 +1130,6 @@ mod tests {
             assert!(!left.iter().any(|n| n == name));
         }
         assert!(left.iter().any(|n| n == "bkfwob_status"));
-        assert_eq!(left.len(), 9, "{left:?}");
+        assert_eq!(left.len(), 10, "{left:?}");
     }
 }

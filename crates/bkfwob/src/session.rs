@@ -18,10 +18,13 @@ use bkfwob_core::types::{
 use jiff::Timestamp;
 
 use crate::config::{BrokerKind, Config};
+use crate::serve::RemoteBroker;
 
 /// Every adapter this build has, behind one type, so the desk stays monomorphic.
 pub enum AnyBroker {
     Fake(Box<FakeBroker>),
+    /// Through a running `bkfwob serve`.
+    Remote(Box<RemoteBroker>),
     #[cfg(feature = "ibkr")]
     Ibkr(Box<crate::ibkr::IbkrBroker>),
 }
@@ -30,6 +33,7 @@ macro_rules! each {
     ($self:ident, $b:ident => $e:expr) => {
         match $self {
             AnyBroker::Fake($b) => $e,
+            AnyBroker::Remote($b) => $e,
             #[cfg(feature = "ibkr")]
             AnyBroker::Ibkr($b) => $e,
         }
@@ -99,6 +103,8 @@ pub struct Target {
     /// Connect with any free client id: the command neither places nor changes a single order, so
     /// it need not be the client that did, and must not fail because that id is taken.
     pub any_client_id: bool,
+    /// Connect directly even while `bkfwob serve` runs: a client id was asked for by name.
+    pub direct: bool,
 }
 
 impl Target {
@@ -128,6 +134,7 @@ impl Target {
             state_root,
             watch: false,
             any_client_id: false,
+            direct: false,
             config,
         })
     }
@@ -140,38 +147,45 @@ impl Target {
         StateDir::open(&self.state_root, &self.scope())
     }
 
-    fn fake_path(&self) -> PathBuf {
+    pub(crate) fn fake_path(&self) -> PathBuf {
         self.state_root.join(self.scope()).join("fake.json")
     }
 
-    /// Connects and returns a desk whose account has been checked against the mode.
+    pub(crate) fn fake(&self) -> Result<FakeBroker> {
+        let mut fake =
+            FakeBroker::load_or_new(&self.fake_path(), clock::system(), self.config.fake.cash)?;
+        if self.mode == Mode::Live {
+            fake.set_mode(Mode::Live, "FAKE-LIVE");
+        }
+        Ok(fake)
+    }
+
+    /// Connects, through `bkfwob serve` when it runs, and returns a desk whose account has been checked against the mode.
     pub fn open(&self) -> Result<Session> {
         live_gate(self.mode, std::env::var(LIVE_ENV).ok().as_deref())
             .map_err(anyhow::Error::msg)?;
         let state = self.state()?;
         let clock = clock::system();
-        let broker = match self.kind {
-            BrokerKind::Fake => {
-                let mut fake = FakeBroker::load_or_new(
-                    &self.fake_path(),
-                    clock.clone(),
-                    self.config.fake.cash,
-                )?;
-                if self.mode == Mode::Live {
-                    fake.set_mode(Mode::Live, "FAKE-LIVE");
-                }
-                AnyBroker::Fake(Box::new(fake))
-            }
+        let served = if self.direct {
+            None
+        } else {
+            RemoteBroker::find(self)?
+        };
+        let broker = match (served, self.kind) {
+            (Some(remote), _) => AnyBroker::Remote(Box::new(remote)),
+            (None, BrokerKind::Fake) => AnyBroker::Fake(Box::new(self.fake()?)),
             #[cfg(feature = "ibkr")]
-            BrokerKind::Ibkr => AnyBroker::Ibkr(Box::new(crate::ibkr::IbkrBroker::connect(
-                &self.config.ibkr,
-                self.mode,
-                self.watch,
-                self.any_client_id,
-            )?)),
+            (None, BrokerKind::Ibkr) => {
+                AnyBroker::Ibkr(Box::new(crate::ibkr::IbkrBroker::connect(
+                    &self.config.ibkr,
+                    self.mode,
+                    self.watch,
+                    self.any_client_id,
+                )?))
+            }
             #[cfg(not(feature = "ibkr"))]
-            BrokerKind::Ibkr => bail!("this build has no ibkr adapter (feature `ibkr`)"),
-            BrokerKind::Alpaca => bail!("the alpaca adapter is not built yet"),
+            (None, BrokerKind::Ibkr) => bail!("this build has no ibkr adapter (feature `ibkr`)"),
+            (None, BrokerKind::Alpaca) => bail!("the alpaca adapter is not built yet"),
         };
         let mut desk = Desk::open(broker, state, self.config.limits.clone(), clock)?;
         let account = desk
@@ -192,6 +206,10 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn is_served(&self) -> bool {
+        matches!(self.desk.broker(), AnyBroker::Remote(_))
+    }
+
     /// Journals whatever the broker queued during the command, and persists the fake.
     pub fn close(mut self) -> Result<()> {
         self.desk.drain()?;

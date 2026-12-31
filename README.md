@@ -42,6 +42,7 @@ bkfwob cancel ID... | all [SYMBOL...]
 bkfwob flatten AAPL | all                  cancel, then close at market; works while halted
 bkfwob reconcile
 bkfwob watch [orders|fills|account]        live events; runs beside the other commands
+bkfwob serve [start|stop|status]           hold the broker connection for all the others
 bkfwob halt [REASON...] | resume           kill switch for every bkfwob process
 ```
 
@@ -76,6 +77,21 @@ Each kind has its own limits (`[limits.option]`, `[limits.future]`, `[limits.for
 
 Combos and futures options are not supported.
 
+## One connection for everything: `bkfwob serve`
+
+IB takes one connection per client id, so without a server a command waits for, or fails on, an MCP
+server that is trading. `bkfwob serve start` runs one process in the background that holds the
+connection; every other bkfwob command, `watch` and MCP server then goes through it, with nothing
+to configure. `bkfwob serve` alone runs it in the terminal.
+
+- It runs until `bkfwob serve stop` (or Ctrl+C), and reconnects after Gateway's daily restart.
+  Neither `halt` nor idling ends it. Orders keep working at the broker when it stops.
+- Guardrails, the journal and `HALT` work as they do without it: each process checks its own orders.
+- One runs per broker, mode and state directory, reachable only by your user. `serve.log` is in the
+  state directory.
+- After an upgrade, restart it: a server of another version is refused.
+- `--client-id` goes around it.
+
 ## MCP
 
 `bkfwob mcp` serves the account to an LLM agent over stdio:
@@ -85,14 +101,20 @@ Combos and futures options are not supported.
 ```
 
 Read tools (`status`, `limits`, `account`, `positions`, `orders`, `fills`, `quote`, `contract`,
-`option_chain`) and write
-tools (`preview_order`, `place_order`, `modify_order`, `cancel_order`, `cancel_all`, `halt`),
+`option_chain`, `wait_events`) and write tools
+(`preview_order`, `place_order`, `modify_order`, `cancel_order`, `cancel_all`, `halt`),
 all prefixed `bkfwob_`. Orders are previewed first: a preview that passes the guardrails returns
 a single-use token, valid 60 seconds, and `place_order` takes only that token, so the agent
 places exactly what it looked at. Refusals come back structured, with the same stable codes as
 the CLI. The broker and mode are fixed when the server starts; no tool can reach a live account,
 and a live account needs `[mcp] allow_live = true` as well as the usual two keys. An agent can
 halt trading but not resume it. `--read-only` removes the write tools from the listing.
+
+`wait_events` returns as soon as an order changes or fills, or after at most 60 seconds, with a
+`next` number to continue from. Through `bkfwob serve` it covers every client id's orders; without
+it, only those placed by this MCP server, and events that fall between two connections are missed.
+Without `bkfwob serve`, the MCP server lets go of its connection after 30 seconds without a call. It
+starts even when Gateway is down, and connects when a tool needs it.
 
 ## Paper and live
 
@@ -124,7 +146,7 @@ from the account id (`DU…` or `DF…` is paper), never from the port. Market o
 notional quantities and fractional shares are refused up front. Quotes carry the last trade's
 time, so on a closed market a market order is refused as stale.
 
-IB allows one connection per client id, so `watch` connects with its own, `master_client_id` (18 by
+IB allows one connection per client id, so without `bkfwob serve` (which takes both) `watch` connects with its own, `master_client_id` (18 by
 default). Set the same number as "Master API client ID" in Gateway/TWS (Configure > API > Settings);
 without that IB does not send it the orders other client ids place. Commands that only read, a
 `preview`, and `halt` take a random free id (1000-9999), so they work while `bkfwob mcp` or another

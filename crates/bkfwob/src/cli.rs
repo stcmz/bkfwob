@@ -9,10 +9,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use bkfwob_core::broker::{Broker, BrokerEvent};
+use bkfwob_core::broker::{Broker, BrokerError, BrokerEvent};
 use bkfwob_core::clock::{EXCHANGE_TZ, exchange_date};
 use bkfwob_core::contract::{ChainQuery, expiring};
-use bkfwob_core::desk::{Preview, Reconciliation};
+use bkfwob_core::desk::{Preview, Reconciliation, broker_error_of};
 use bkfwob_core::journal::{Entry, Journal};
 use bkfwob_core::tokens::{OrderTokens, is_symbol};
 use bkfwob_core::types::{
@@ -25,7 +25,7 @@ use jiff::{SignedDuration, Timestamp};
 
 use crate::config::{BrokerKind, Config, Source};
 use crate::output::{self, Format, Rows, money, num};
-use crate::session::{Session, Target};
+use crate::session::{AnyBroker, Session, Target};
 
 pub const CLI_AFTER_HELP: &str = "\
 Common tokens (any command, any order, case-sensitive):
@@ -147,12 +147,30 @@ Streams broker events, journaling each, until interrupted. A reconnect triggers 
 
 On IBKR it connects as [ibkr] master_client_id (default 18), so other commands keep working
 beside it. Set that number as the Master API client ID in Gateway/TWS (Configure > API >
-Settings); otherwise watch sees no orders placed by other client ids. IBKR sends no `account`
-events yet.
+Settings); otherwise watch sees no orders placed by other client ids. While `bkfwob serve` runs,
+watch goes through it instead. IBKR sends no `account` events yet.
 
 Examples:
   bkfwob watch
   bkfwob watch fills jsonl";
+
+pub const SERVE_AFTER_HELP: &str = "\
+Holds the broker connections for every other bkfwob process: commands, `watch` and MCP servers go
+through it while it runs, so none of them waits for a client id. Guardrails and the journal stay
+with each of them.
+
+  serve           run in this terminal until Ctrl+C
+  serve start     run in the background, logging to serve.log in the state directory
+  serve stop      end it, wherever it runs; working orders keep working at the broker
+  serve status    whether it runs, and is connected
+
+It survives Gateway's daily restart, has no idle timeout, and is not ended by `halt`. On IBKR it
+takes client ids 17 ([ibkr] client_id) and 18 (master_client_id). Only your user can reach it.
+One runs per broker, mode and state directory.
+
+Examples:
+  bkfwob serve start
+  bkfwob serve status";
 
 pub const MCP_AFTER_HELP: &str = "\
 Register with an MCP client, e.g. Claude Code:
@@ -258,6 +276,9 @@ pub enum Command {
     /// Stream broker events.
     #[command(after_help = WATCH_AFTER_HELP)]
     Watch(Items),
+    /// Hold the broker connection for all other bkfwob processes.
+    #[command(after_help = SERVE_AFTER_HELP)]
+    Serve(Items),
     /// Kill switch: stop all order entry and cancel everything working.
     #[command(after_help = HALT_AFTER_HELP)]
     Halt(Items),
@@ -441,6 +462,7 @@ impl Cli {
         }
         let mut target = Target::resolve(config, common.kind, common.mode, self.state.as_deref())?;
         target.watch = matches!(self.command, Command::Watch(_));
+        target.direct = self.client_id.is_some();
         target.any_client_id = self.client_id.is_none() && self.needs_no_client_id(&common.rest);
         Ok((target, source))
     }
@@ -480,6 +502,7 @@ impl Cli {
             | Command::Flatten(i)
             | Command::Reconcile(i)
             | Command::Watch(i)
+            | Command::Serve(i)
             | Command::Halt(i)
             | Command::Resume(i) => &i.items,
             #[cfg(feature = "mcp")]
@@ -494,6 +517,12 @@ impl Cli {
         if let Command::Mcp(m) = &self.command {
             no_tokens(rest, "mcp")?;
             return crate::mcp::serve(target, m.read_only);
+        }
+        if let Command::Serve(_) = &self.command {
+            if rest.len() > 1 {
+                bail!("serve takes one of start, stop or status");
+            }
+            return crate::serve::command(target, rest.first().map(String::as_str));
         }
         let out = &mut std::io::stdout().lock();
         match &self.command {
@@ -580,6 +609,7 @@ fn status(
             },
         ),
     ];
+    pairs.push(("serve", crate::serve::summary(target)));
     let limits = &target.config.limits;
     match target.open() {
         Ok(mut session) => {
@@ -1099,12 +1129,36 @@ fn watch(
     }
     let show = |kind: &str| kinds.is_empty() || kinds.iter().any(|k| k == kind);
     let offline = session.desk.broker().name() == "fake";
-    loop {
-        let Some(event) = session.desk.pump(Duration::from_secs(1))? else {
-            if offline {
-                return Ok(());
+    // An outage ends by itself, unless it is `bkfwob serve` that went away.
+    let lost = |session: &Session, error: &anyhow::Error| {
+        matches!(broker_error_of(error), Some(BrokerError::Disconnected(_)))
+            && match session.desk.broker() {
+                AnyBroker::Remote(remote) => remote.is_running(),
+                _ => true,
             }
-            continue;
+    };
+    let mut behind = false;
+    loop {
+        if behind {
+            // Whatever happened meanwhile was not told.
+            match session.desk.reconcile() {
+                Ok(_) => behind = false,
+                Err(e) if lost(session, &e) => {
+                    std::thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let event = match session.desk.pump(Duration::from_secs(1)) {
+            Ok(Some(event)) => event,
+            Ok(None) if offline => return Ok(()),
+            Ok(None) => continue,
+            Err(e) if lost(session, &e) => {
+                behind = true;
+                continue;
+            }
+            Err(e) => return Err(e),
         };
         let (kind, line) = match &event {
             BrokerEvent::Order { order } => (
@@ -1238,6 +1292,7 @@ mod tests {
             CANCEL_AFTER_HELP,
             FLATTEN_AFTER_HELP,
             WATCH_AFTER_HELP,
+            SERVE_AFTER_HELP,
             HALT_AFTER_HELP,
             #[cfg(feature = "mcp")]
             MCP_AFTER_HELP,

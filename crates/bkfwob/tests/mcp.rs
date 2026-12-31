@@ -14,18 +14,28 @@ struct Server {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
-    _dir: TempDir,
+    _dir: Option<TempDir>,
 }
 
 impl Server {
     fn start(config: &str, args: &[&str], live: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("config.toml"), config).unwrap();
+        let path = dir.path().to_path_buf();
+        Self::spawn(&path, args, live, Some(dir))
+    }
+
+    /// Shares another server's config and state.
+    fn beside(dir: &std::path::Path, args: &[&str]) -> Self {
+        Self::spawn(dir, args, false, None)
+    }
+
+    fn spawn(path: &std::path::Path, args: &[&str], live: bool, dir: Option<TempDir>) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_bkfwob"));
         cmd.arg("mcp")
             .args(args)
-            .env("BKFWOB_STATE", dir.path().join("state"))
-            .env("BKFWOB_CONFIG", dir.path().join("config.toml"))
+            .env("BKFWOB_STATE", path.join("state"))
+            .env("BKFWOB_CONFIG", path.join("config.toml"))
             .env_remove("BKFWOB_LIVE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -236,4 +246,68 @@ fn a_live_account_needs_allow_live() {
     );
     let (status, _) = s.call("bkfwob_status", json!({}));
     assert_eq!(status["mode"], "live");
+}
+
+/// Another process's order reaches an agent that waits, when `bkfwob serve` runs; and the server
+/// keeps working when that one comes and goes.
+#[test]
+fn waiting_reports_events_with_and_without_serve() {
+    let mut s = Server::fake(&[]);
+    let (now, err) = s.call("bkfwob_wait_events", json!({ "timeout_secs": 0 }));
+    assert!(!err, "{now}");
+    assert_eq!(now["all_orders"], false);
+    let next = now["next"].clone();
+    let (preview, _) = s.call("bkfwob_preview_order", buy(2.0, 10.0));
+    s.call(
+        "bkfwob_place_order",
+        json!({ "token": preview["token"].as_str().unwrap() }),
+    );
+    let (news, _) = s.call("bkfwob_wait_events", json!({ "since": next }));
+    assert_eq!(news["events"][0]["event"], "order", "{news}");
+    assert!(news["next"].as_u64() > next.as_u64());
+    let (fills, _) = s.call(
+        "bkfwob_wait_events",
+        json!({ "since": next, "kinds": ["fills"], "timeout_secs": 0 }),
+    );
+    assert_eq!(fills["events"], json!([]));
+}
+
+#[test]
+fn an_agent_hears_of_other_processes_through_serve() {
+    let s = Server::fake(&["--read-only"]);
+    let run = |dir: &std::path::Path, args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_bkfwob"))
+            .args(args)
+            .env("BKFWOB_STATE", dir.join("state"))
+            .env("BKFWOB_CONFIG", dir.join("config.toml"))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let dir = s._dir.as_ref().unwrap().path().to_path_buf();
+    run(&dir, &["serve", "start"]);
+    // The connection it opened at the start is its own; a new server goes through serve.
+    let mut agent = Server::beside(&dir, &["--read-only"]);
+    let (now, _) = agent.call("bkfwob_wait_events", json!({ "timeout_secs": 0 }));
+    run(&dir, &["buy", "MSFT", "3"]);
+    let (news, _) = agent.call(
+        "bkfwob_wait_events",
+        json!({ "since": now["next"], "kinds": ["fills"], "timeout_secs": 10 }),
+    );
+    run(&dir, &["serve", "stop"]);
+    assert_eq!(now["all_orders"], true, "{now}");
+    assert_eq!(
+        news["events"][0]["fill"]["instrument"]["symbol"], "MSFT",
+        "{news}"
+    );
+    let (held, err) = agent.call("bkfwob_positions", json!({}));
+    assert!(!err, "it connects by itself again: {held}");
+    assert_eq!(held["positions"][0]["qty"], 3.0);
+    drop(agent);
+    drop(s);
 }
