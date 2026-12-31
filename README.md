@@ -107,7 +107,7 @@ The opt-in paper suite: `BKFWOB_IBKR_PAPER=1 cargo test -p bkfwob --test ibkr_pa
 ## Development
 
 CI (`.github/workflows/ci.yml`) runs rustfmt, clippy, a build with the optional `ibkr` and `mcp`
-features off, the tests on Linux, Windows and macOS, and a check on Rust 1.88, the minimum
+features off, the tests on Linux (a release tests every platform), and a check on Rust 1.88, the minimum
 supported version. Enable the rustfmt pre-commit hook per clone with
 `git config core.hooksPath .githooks`.
 

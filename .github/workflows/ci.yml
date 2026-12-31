@@ -27,13 +27,10 @@ jobs:
       # The adapters and the MCP server are optional features; the core CLI must build without them.
       - run: cargo check -p bkfwob --no-default-features --locked
 
+  # Linux only; the release workflow tests and builds every platform.
   test:
-    name: Test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    name: Test
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
