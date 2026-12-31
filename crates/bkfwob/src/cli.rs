@@ -176,8 +176,8 @@ pub struct Cli {
     /// IB Gateway/TWS port. Overrides [ibkr] port (default 4002 paper, 4001 live).
     #[arg(long, global = true)]
     pub port: Option<u16>,
-    /// IB API client id. Overrides [ibkr] client_id (default 17), or for `watch`
-    /// master_client_id (default 18).
+    /// IB API client id. Default: [ibkr] client_id (17) to trade, master_client_id (18) for
+    /// `watch`, and a random free one for commands that only read and for `halt`.
     #[arg(long, global = true)]
     pub client_id: Option<i32>,
     /// Account id, for logins with several. Overrides [ibkr] account.
@@ -410,7 +410,24 @@ impl Cli {
         }
         let mut target = Target::resolve(config, common.kind, common.mode, self.state.as_deref())?;
         target.watch = matches!(self.command, Command::Watch(_));
+        target.any_client_id = self.client_id.is_none() && self.needs_no_client_id(&common.rest);
         Ok((target, source))
+    }
+
+    /// Whether the command works from any client id. IB ties changing an order to the id that
+    /// placed it, but not reading, nor the cancel-everything request `halt` makes.
+    fn needs_no_client_id(&self, rest: &[String]) -> bool {
+        match &self.command {
+            Command::Status(_)
+            | Command::Account(_)
+            | Command::Positions(_)
+            | Command::Orders(_)
+            | Command::Fills(_)
+            | Command::Quote(_)
+            | Command::Halt(_) => true,
+            Command::Buy(_) | Command::Sell(_) => rest.iter().any(|t| t == "preview"),
+            _ => false,
+        }
     }
 
     pub fn run(self) -> Result<()> {
@@ -979,6 +996,8 @@ fn halt(target: &Target, rest: &[String], format: Format, out: &mut impl Write) 
     } else {
         rest.join(" ")
     };
+    // The file first: it stops every process at once, and connecting can take a while.
+    target.state()?.halt(&reason, Timestamp::now())?;
     let cancelled = match target.open() {
         Ok(mut session) => {
             let result = session.desk.halt(&reason);
@@ -988,7 +1007,6 @@ fn halt(target: &Target, rest: &[String], format: Format, out: &mut impl Write) 
         Err(error) => {
             // No broker: still halt every process, and say plainly what did not happen.
             let state = target.state()?;
-            state.halt(&reason, Timestamp::now())?;
             Journal::open(state.journal_dir())?.append(
                 Timestamp::now(),
                 Entry::Halt {

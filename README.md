@@ -97,7 +97,9 @@ time, so on a closed market a market order is refused as stale.
 
 IB allows one connection per client id, so `watch` connects with its own, `master_client_id` (18 by
 default). Set the same number as "Master API client ID" in Gateway/TWS (Configure > API > Settings);
-without that IB does not send it the orders other client ids place.
+without that IB does not send it the orders other client ids place. Commands that only read, a
+`preview`, and `halt` take a random free id (1000-9999), so they work while `bkfwob mcp` or another
+command holds 17.
 
 The opt-in paper suite: `BKFWOB_IBKR_PAPER=1 cargo test -p bkfwob --test ibkr_paper --
 --ignored --test-threads=1`.

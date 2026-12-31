@@ -86,6 +86,9 @@ pub struct Target {
     pub state_root: PathBuf,
     /// Report every client's orders, not only this connection's (`watch`).
     pub watch: bool,
+    /// Connect with any free client id: the command neither places nor changes a single order, so
+    /// it need not be the client that did, and must not fail because that id is taken.
+    pub any_client_id: bool,
 }
 
 impl Target {
@@ -114,6 +117,7 @@ impl Target {
             mode: configured,
             state_root,
             watch: false,
+            any_client_id: false,
             config,
         })
     }
@@ -153,6 +157,7 @@ impl Target {
                 &self.config.ibkr,
                 self.mode,
                 self.watch,
+                self.any_client_id,
             )?)),
             #[cfg(not(feature = "ibkr"))]
             BrokerKind::Ibkr => bail!("this build has no ibkr adapter (feature `ibkr`)"),

@@ -127,6 +127,48 @@ fn watch_runs_beside_trading_and_sees_its_orders() {
     assert!(seen.contains("cancelled"), "{seen}");
 }
 
+/// While `bkfwob mcp` holds the trading client id, reading and the kill switch must still work.
+/// `halt` cancels everything working in the account.
+#[test]
+#[ignore = "needs an IB paper gateway; see the module docs"]
+fn reading_and_halt_work_while_the_mcp_server_holds_the_client_id() {
+    if !enabled() {
+        return;
+    }
+    let ib = Paper::new();
+    let placed = json(&ib.ok(&["buy", "AAPL", "1", "lmt:5", "gtc", "jsonl"]));
+    let id = placed["client_id"].as_str().unwrap().to_string();
+    let mut server = Command::new(env!("CARGO_BIN_EXE_bkfwob"))
+        .arg("mcp")
+        .env("BKFWOB_STATE", ib.dir.path().join("state"))
+        .env("BKFWOB_CONFIG", ib.dir.path().join("config.toml"))
+        .env_remove("BKFWOB_LIVE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    let result = std::panic::catch_unwind(|| {
+        // The premise: the id really is taken.
+        assert!(!ib.run(&["reconcile"]).status.success());
+        assert!(ib.ok(&["orders", "jsonl"]).contains(&id));
+        ib.ok(&["positions"]);
+        ib.ok(&["buy", "AAPL", "1", "lmt:5", "preview", "jsonl"]);
+        let halted = json(&ib.ok(&["halt", "test", "jsonl"]));
+        assert_eq!(halted["cancelled"], "yes", "{halted}");
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        assert!(!ib.ok(&["orders", "jsonl"]).contains(&id));
+        assert!(!ib.run(&["buy", "AAPL", "1", "lmt:5"]).status.success());
+    });
+    server.kill().unwrap();
+    server.wait().unwrap();
+    if result.is_err() {
+        ib.run(&["cancel", &id]);
+    }
+    result.unwrap();
+}
+
 #[test]
 #[ignore = "needs an IB paper gateway; see the module docs"]
 fn a_market_order_is_refused_when_the_quote_is_stale_or_missing() {

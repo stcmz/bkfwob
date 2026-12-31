@@ -437,6 +437,20 @@ fn classify(error: ibapi::Error, sent: bool) -> BrokerError {
     }
 }
 
+/// Client ids for sessions that need no particular one: clear of the configured ids and of the low
+/// numbers other tools use.
+const ANY_CLIENT_ID: std::ops::Range<i32> = 1000..10_000;
+
+fn random_client_id() -> i32 {
+    use std::hash::{BuildHasher, Hasher};
+    // The standard library's one source of randomness: the seed of a fresh hasher.
+    let random = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    let span = u64::from(ANY_CLIENT_ID.end.abs_diff(ANY_CLIENT_ID.start));
+    ANY_CLIENT_ID.start + i32::try_from(random % span).unwrap_or(0)
+}
+
 pub struct IbkrBroker {
     client: Arc<Client>,
     account: String,
@@ -450,14 +464,34 @@ pub struct IbkrBroker {
 impl IbkrBroker {
     /// `watch` also reports the orders and fills of every other client id, which IB sends only to
     /// the one set as its master client id.
-    pub fn connect(config: &IbkrConfig, mode: Mode, watch: bool) -> Result<Self, BrokerError> {
+    ///
+    /// `any_id` connects with a random free client id instead of the configured one: for a
+    /// session that places and changes no order, so that it works while another holds that id.
+    pub fn connect(
+        config: &IbkrConfig,
+        mode: Mode,
+        watch: bool,
+        any_id: bool,
+    ) -> Result<Self, BrokerError> {
         let address = format!("{}:{}", config.host, config.port_for(mode));
-        let client = Client::connect(&address, config.client_id).map_err(|e| {
-            BrokerError::Disconnected(format!(
-                "cannot reach IB Gateway/TWS at {address} (client id {}): {e}",
+        let mut tries = if any_id { 5 } else { 1 };
+        let client = loop {
+            let id = if any_id {
+                random_client_id()
+            } else {
                 config.client_id
-            ))
-        })?;
+            };
+            tries -= 1;
+            match Client::connect(&address, id) {
+                Ok(client) => break client,
+                Err(ibapi::Error::ClientIdInUse { .. }) if tries > 0 => {}
+                Err(e) => {
+                    return Err(BrokerError::Disconnected(format!(
+                        "cannot reach IB Gateway/TWS at {address} (client id {id}): {e}"
+                    )));
+                }
+            }
+        };
         let accounts = client.managed_accounts().map_err(|e| classify(e, false))?;
         let account = match (&config.account, accounts.as_slice()) {
             (Some(wanted), _) if accounts.iter().any(|a| a == wanted) => wanted.clone(),
@@ -1330,6 +1364,14 @@ mod tests {
     fn foreign_orders_get_a_perm_id_based_id() {
         assert_eq!(map::client_id("", 98765).as_str(), "ib-98765");
         assert_eq!(map::client_id("bk-x", 98765).as_str(), "bk-x");
+    }
+
+    #[test]
+    fn random_client_ids_vary_and_stay_in_range() {
+        let ids: std::collections::HashSet<i32> =
+            (0..200).map(|_| super::random_client_id()).collect();
+        assert!(ids.iter().all(|id| super::ANY_CLIENT_ID.contains(id)));
+        assert!(ids.len() > 100, "{} distinct of 200", ids.len());
     }
 
     #[test]
