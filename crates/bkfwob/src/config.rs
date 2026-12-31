@@ -72,6 +72,10 @@ pub struct IbkrConfig {
     /// order can only be modified or cancelled from the client id that placed it, so this must
     /// stay stable across runs and differ from any downloader's.
     pub client_id: i32,
+    /// The client id `watch` connects with. It differs from `client_id` so that watching does not
+    /// lock out trading (IB allows one connection per id), and it only sees the orders
+    /// `client_id` places if Gateway/TWS has it as its "Master API client ID".
+    pub master_client_id: i32,
     /// Required when the login has more than one account.
     pub account: Option<String>,
     /// Seconds to wait for a reply before an order's outcome is declared unknown.
@@ -84,6 +88,7 @@ impl Default for IbkrConfig {
             host: "127.0.0.1".into(),
             port: None,
             client_id: 17,
+            master_client_id: 18,
             account: None,
             timeout_secs: 10,
         }
@@ -197,6 +202,7 @@ mod tests {
         assert_eq!(config.ibkr.port_for(Mode::Paper), 4002);
         assert_eq!(config.ibkr.port_for(Mode::Live), 4001);
         assert_eq!(config.ibkr.client_id, 17);
+        assert_eq!(config.ibkr.master_client_id, 18);
     }
 
     #[test]

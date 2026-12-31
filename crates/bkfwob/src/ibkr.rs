@@ -20,10 +20,10 @@
 //! - Notional (`usd:`) orders and fractional shares are not offered: IB's API supports them only
 //!   in narrow cases, and an order IB would silently resize is worse than one refused up front.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bkfwob_core::broker::{Broker, BrokerError, BrokerEvent, Capabilities};
 use bkfwob_core::types::{
@@ -34,8 +34,8 @@ use ibapi::accounts::AccountGroup;
 use ibapi::accounts::{AccountSummaryResult, PositionUpdate};
 use ibapi::client::blocking::Client;
 use ibapi::orders::{
-    ApiOnly, CancelOrder, CompletedOrder, ExecutionFilter, Executions, OrderData, OrderUpdate,
-    Orders, PlaceOrder,
+    ApiOnly, AutoBind, CancelOrder, CompletedOrder, ExecutionFilter, Executions, OrderData,
+    OrderUpdate, Orders, PlaceOrder,
 };
 use ibapi::subscriptions::SubscriptionItem;
 use jiff::Timestamp;
@@ -145,6 +145,16 @@ pub mod map {
             }
         }
         order
+    }
+
+    /// What identifies an order in the stream. IB numbers orders per client id, and gives every
+    /// hand-placed TWS order the id 0; those go by their permanent id.
+    pub fn order_key(client_id: i32, order_id: i32, perm_id: i64) -> (i32, i64) {
+        if order_id > 0 {
+            (client_id, order_id.into())
+        } else {
+            (client_id, -perm_id)
+        }
     }
 
     /// Our id for an IB order: the `orderRef` we set, or `ib-<permId>` for orders placed
@@ -438,7 +448,9 @@ pub struct IbkrBroker {
 }
 
 impl IbkrBroker {
-    pub fn connect(config: &IbkrConfig, mode: Mode) -> Result<Self, BrokerError> {
+    /// `watch` also reports the orders and fills of every other client id, which IB sends only to
+    /// the one set as its master client id.
+    pub fn connect(config: &IbkrConfig, mode: Mode, watch: bool) -> Result<Self, BrokerError> {
         let address = format!("{}:{}", config.host, config.port_for(mode));
         let client = Client::connect(&address, config.client_id).map_err(|e| {
             BrokerError::Disconnected(format!(
@@ -466,7 +478,16 @@ impl IbkrBroker {
         let client = Arc::new(client);
         let commissions = Arc::new(Mutex::new(HashMap::new()));
         let (sender, events) = mpsc::channel();
-        spawn_event_thread(client.clone(), sender, commissions.clone())?;
+        if watch {
+            spawn_watch_thread(Watcher::new(
+                client.clone(),
+                account.clone(),
+                Duration::from_secs(config.timeout_secs.max(1)),
+                sender.clone(),
+                commissions.clone(),
+            )?)?;
+        }
+        spawn_event_thread(client.clone(), account.clone(), sender, commissions.clone())?;
         Ok(Self {
             mode: map::mode_of(&account),
             client,
@@ -602,12 +623,13 @@ where
     I: Iterator<Item = Result<SubscriptionItem<Orders>, ibapi::Error>>,
 {
     let mut data: Vec<OrderData> = Vec::new();
-    let mut statuses: HashMap<i32, ibapi::orders::OrderStatus> = HashMap::new();
+    // By client as well as number: the list covers every client, and each numbers its own.
+    let mut statuses: HashMap<(i32, i64), ibapi::orders::OrderStatus> = HashMap::new();
     for item in items {
         match item.map_err(|e| classify(e, false))? {
             SubscriptionItem::Data(Orders::OpenOrder(d)) => data.push(d),
             SubscriptionItem::Data(Orders::OrderStatus(s)) => {
-                statuses.insert(s.order_id, s);
+                statuses.insert(map::order_key(s.client_id, s.order_id, s.perm_id), s);
             }
             SubscriptionItem::Notice(_) => {}
             // Items were lost (a reconnect mid-listing): a partial list would hide orders.
@@ -621,17 +643,296 @@ where
     Ok(data
         .into_iter()
         .map(|d| {
-            let s = statuses.remove(&d.order.order_id);
+            let o = &d.order;
+            let s = statuses.remove(&map::order_key(o.client_id, o.order_id, o.perm_id));
             (d, s)
         })
         .collect())
 }
 
-/// Turns IB's account-wide order update stream into events. Order details and statuses arrive
+/// The account's executions since `since`, from every client id.
+fn list_fills(
+    client: &Client,
+    account: &str,
+    timeout: Duration,
+    commissions_seen: &Mutex<HashMap<String, f64>>,
+    since: Timestamp,
+) -> Result<Vec<Fill>, BrokerError> {
+    let filter = ExecutionFilter {
+        account: account.to_string(),
+        // ibapi sends it in UTC (`yyyymmdd hh:mm:ss UTC`), which TWS accepts.
+        time: time::OffsetDateTime::from_unix_timestamp(since.as_second()).ok(),
+        ..ExecutionFilter::default()
+    };
+    let subscription = client.executions(filter).map_err(|e| classify(e, false))?;
+    let mut executions = Vec::new();
+    let mut commissions: HashMap<String, f64> = HashMap::new();
+    for item in subscription.timeout_iter(timeout) {
+        match item.map_err(|e| classify(e, false))? {
+            SubscriptionItem::Data(Executions::ExecutionData(e)) => executions.push(e),
+            SubscriptionItem::Data(Executions::CommissionAndFeesReport(r)) => {
+                commissions.insert(r.execution_id, r.commission_and_fees);
+            }
+            SubscriptionItem::Notice(_) => {}
+            // A partial list of executions would look like fills that never happened.
+            SubscriptionItem::Gap(gap) => {
+                return Err(BrokerError::Disconnected(format!(
+                    "the execution list was interrupted ({gap:?}); try again"
+                )));
+            }
+        }
+    }
+    let known = commissions_seen
+        .lock()
+        .map(|c| c.clone())
+        .unwrap_or_default();
+    let now = Timestamp::now();
+    Ok(executions
+        .iter()
+        .filter(|e| e.contract.security_type == Some(ibapi::contracts::SecurityType::Stock))
+        .map(|e| {
+            let id = &e.execution.execution_id;
+            let commission = commissions.get(id).or_else(|| known.get(id)).copied();
+            map::fill(e, commission, now)
+        })
+        .filter(|f| f.time >= since)
+        .collect())
+}
+
+/// Follows the orders of the login's *other* client ids, for `watch`.
+///
+/// IB pushes them to the master client id, but ibapi routes another client's frames only to
+/// open-order listings, never to `order_update_stream`. The `auto_open_orders` stream is the
+/// listing with no end, so it receives them for as long as it is held. Other clients' executions
+/// are not delivered at all: they are fetched when an order's filled quantity grows.
+struct Watcher {
+    client: Arc<Client>,
+    account: String,
+    timeout: Duration,
+    sender: Sender<BrokerEvent>,
+    commissions: Arc<Mutex<HashMap<String, f64>>>,
+    since: Timestamp,
+    /// Executions already reported, or older than the watch.
+    seen: HashSet<String>,
+    orders: HashMap<(i32, i64), Watched>,
+    /// Orders whose fills have not all shown up yet: filled quantity, and tries left.
+    awaited: HashMap<ClientOrderId, (f64, u32)>,
+}
+
+struct Watched {
+    data: OrderData,
+    status: Option<ibapi::orders::OrderStatus>,
+    /// What was last sent; IB repeats itself.
+    sent: Option<Order>,
+}
+
+/// The watcher's receiver is gone: the session ended.
+struct Closed;
+
+impl Watcher {
+    const TICK: Duration = Duration::from_millis(500);
+
+    fn new(
+        client: Arc<Client>,
+        account: String,
+        timeout: Duration,
+        sender: Sender<BrokerEvent>,
+        commissions: Arc<Mutex<HashMap<String, f64>>>,
+    ) -> Result<Self, BrokerError> {
+        let since = Timestamp::now()
+            .checked_sub(jiff::SignedDuration::from_hours(24))
+            .map_err(|e| BrokerError::Other(e.to_string()))?;
+        let seen = list_fills(&client, &account, timeout, &commissions, since)?
+            .into_iter()
+            .map(|f| f.exec_id)
+            .collect();
+        Ok(Self {
+            client,
+            account,
+            timeout,
+            sender,
+            commissions,
+            since,
+            seen,
+            orders: HashMap::new(),
+            awaited: HashMap::new(),
+        })
+    }
+
+    fn send(&self, event: BrokerEvent) -> Result<(), Closed> {
+        self.sender.send(event).map_err(|_| Closed)
+    }
+
+    fn notice(&self, message: String) -> Result<(), Closed> {
+        self.send(BrokerEvent::Notice { message })
+    }
+
+    /// Says so when Gateway's master client id is not ours: watch would be silent for no visible
+    /// reason. A gateway too old to be asked is left alone.
+    fn check_master(&self) -> Result<(), Closed> {
+        let ours = self.client.client_id();
+        let Some(settings) = self
+            .client
+            .config()
+            .ok()
+            .and_then(|c| c.api)
+            .and_then(|a| a.settings)
+        else {
+            return Ok(());
+        };
+        match settings.master_client_id {
+            Some(id) if id == ours => Ok(()),
+            other => self.notice(format!(
+                "IB's Master API client ID is {}, not {ours}, so orders placed by other client \
+                 ids will not show here; set it to {ours} in Gateway/TWS",
+                other.map_or("not set".to_string(), |id| id.to_string())
+            )),
+        }
+    }
+
+    fn run(mut self) {
+        if self.check_master().is_err() {
+            return;
+        }
+        while self.follow().is_ok() {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    /// Reads one subscription until it ends; the caller opens another.
+    fn follow(&mut self) -> Result<(), Closed> {
+        let client = self.client.clone();
+        let Ok(stream) = client.auto_open_orders(AutoBind::No) else {
+            // Reported by the event thread, which watches the same connection.
+            return self.notice("cannot follow other clients' orders; retrying".into());
+        };
+        self.list();
+        loop {
+            let asked = Instant::now();
+            match stream.next_timeout(Self::TICK) {
+                Some(Ok(SubscriptionItem::Data(Orders::OpenOrder(d)))) => self.opened(d)?,
+                Some(Ok(SubscriptionItem::Data(Orders::OrderStatus(s)))) => self.moved(s)?,
+                // The event thread reports the reconnect; here, only catch up.
+                Some(Ok(SubscriptionItem::Gap(_))) => self.list(),
+                Some(Ok(SubscriptionItem::Notice(_))) => {}
+                Some(Err(_)) => return Ok(()),
+                None if asked.elapsed() < Self::TICK / 2 => return Ok(()),
+                None => {}
+            }
+            self.collect_fills()?;
+        }
+    }
+
+    /// Asks for the open orders. The reply reaches the stream too, which is where it is read.
+    fn list(&self) {
+        if let Ok(listing) = self.client.all_open_orders() {
+            listing.timeout_iter(self.timeout).for_each(drop);
+        }
+    }
+
+    /// Another client's order in this account; our own are the event thread's.
+    fn opened(&mut self, data: OrderData) -> Result<(), Closed> {
+        let o = &data.order;
+        if o.client_id == self.client.client_id()
+            || !(o.account.is_empty() || o.account == self.account)
+        {
+            return Ok(());
+        }
+        let key = map::order_key(o.client_id, o.order_id, o.perm_id);
+        let (status, sent) = match self.orders.remove(&key) {
+            Some(w) => (w.status, w.sent),
+            None => (None, None),
+        };
+        // An order first seen here is reported with the status that follows, which knows how
+        // much has filled.
+        let changed = status.is_some();
+        self.orders.insert(key, Watched { data, status, sent });
+        if changed { self.report(key) } else { Ok(()) }
+    }
+
+    fn moved(&mut self, status: ibapi::orders::OrderStatus) -> Result<(), Closed> {
+        let key = map::order_key(status.client_id, status.order_id, status.perm_id);
+        let Some(watched) = self.orders.get_mut(&key) else {
+            return Ok(());
+        };
+        watched.status = Some(status);
+        self.report(key)
+    }
+
+    fn report(&mut self, key: (i32, i64)) -> Result<(), Closed> {
+        let Some(watched) = self.orders.get_mut(&key) else {
+            return Ok(());
+        };
+        let Some(order) = map::order_from(&watched.data, watched.status.as_ref(), Timestamp::now())
+        else {
+            return Ok(());
+        };
+        let before = watched.sent.as_ref().map_or(0.0, |o| o.filled_qty);
+        if watched.sent.as_ref().is_some_and(|last| {
+            *last
+                == Order {
+                    updated_at: last.updated_at,
+                    ..order.clone()
+                }
+        }) {
+            return Ok(());
+        }
+        watched.sent = Some(order.clone());
+        if order.filled_qty > before {
+            self.awaited
+                .insert(order.client_id.clone(), (order.filled_qty, 10));
+        }
+        self.send(BrokerEvent::Order { order })
+    }
+
+    /// Fetches the executions behind a filled quantity that grew, trying again while they lag.
+    fn collect_fills(&mut self) -> Result<(), Closed> {
+        if self.awaited.is_empty() {
+            return Ok(());
+        }
+        let fills = list_fills(
+            &self.client,
+            &self.account,
+            self.timeout,
+            &self.commissions,
+            self.since,
+        )
+        .unwrap_or_default();
+        self.awaited.retain(|id, (filled, tries)| {
+            let found: f64 = fills
+                .iter()
+                .filter(|f| f.client_id == *id)
+                .map(|f| f.qty)
+                .sum();
+            *tries -= 1;
+            found + 1e-9 < *filled && *tries > 0
+        });
+        for fill in fills {
+            if self.seen.insert(fill.exec_id.clone()) {
+                self.send(BrokerEvent::Fill { fill })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn spawn_watch_thread(watcher: Watcher) -> Result<(), BrokerError> {
+    std::thread::Builder::new()
+        .name("ibkr-watch".into())
+        .spawn(move || watcher.run())
+        .map_err(|e| BrokerError::Other(e.to_string()))?;
+    Ok(())
+}
+
+/// Turns IB's order update stream into events. Order details and statuses arrive
 /// as separate messages; the thread keeps the latest details per IB order id so each status can
 /// be reported as a whole order.
+///
+/// ibapi keeps this stream to the connection's own orders, even under the master client id;
+/// `spawn_watch_thread` covers the others.
 fn spawn_event_thread(
     client: Arc<Client>,
+    account: String,
     sender: Sender<BrokerEvent>,
     commissions: Arc<Mutex<HashMap<String, f64>>>,
 ) -> Result<(), BrokerError> {
@@ -641,18 +942,30 @@ fn spawn_event_thread(
     std::thread::Builder::new()
         .name("ibkr-events".into())
         .spawn(move || {
-            let mut known: HashMap<i32, OrderData> = HashMap::new();
+            let mut known: HashMap<(i32, i64), OrderData> = HashMap::new();
+            let ours = |a: &str| a.is_empty() || a == account;
             for item in stream.iter() {
                 let now = Timestamp::now();
                 let event = match item {
+                    Ok(SubscriptionItem::Data(OrderUpdate::OpenOrder(d)))
+                        if !ours(&d.order.account) =>
+                    {
+                        None
+                    }
+                    Ok(SubscriptionItem::Data(OrderUpdate::ExecutionData(e)))
+                        if !ours(&e.execution.account) =>
+                    {
+                        None
+                    }
                     Ok(SubscriptionItem::Data(OrderUpdate::OpenOrder(d))) => {
                         let event = map::order_from(&d, None, now)
                             .map(|order| BrokerEvent::Order { order });
-                        known.insert(d.order.order_id, d);
+                        let o = &d.order;
+                        known.insert(map::order_key(o.client_id, o.order_id, o.perm_id), d);
                         event
                     }
                     Ok(SubscriptionItem::Data(OrderUpdate::OrderStatus(s))) => known
-                        .get(&s.order_id)
+                        .get(&map::order_key(s.client_id, s.order_id, s.perm_id))
                         .and_then(|d| map::order_from(d, Some(&s), now))
                         .map(|order| BrokerEvent::Order { order }),
                     Ok(SubscriptionItem::Data(OrderUpdate::ExecutionData(e))) => {
@@ -815,49 +1128,13 @@ impl Broker for IbkrBroker {
     }
 
     fn fills(&mut self, since: Timestamp) -> Result<Vec<Fill>, BrokerError> {
-        let filter = ExecutionFilter {
-            account: self.account.clone(),
-            // ibapi sends it in UTC (`yyyymmdd hh:mm:ss UTC`), which TWS accepts.
-            time: time::OffsetDateTime::from_unix_timestamp(since.as_second()).ok(),
-            ..ExecutionFilter::default()
-        };
-        let subscription = self
-            .client
-            .executions(filter)
-            .map_err(|e| classify(e, false))?;
-        let mut executions = Vec::new();
-        let mut commissions: HashMap<String, f64> = HashMap::new();
-        for item in subscription.timeout_iter(self.timeout) {
-            match item.map_err(|e| classify(e, false))? {
-                SubscriptionItem::Data(Executions::ExecutionData(e)) => executions.push(e),
-                SubscriptionItem::Data(Executions::CommissionAndFeesReport(r)) => {
-                    commissions.insert(r.execution_id, r.commission_and_fees);
-                }
-                SubscriptionItem::Notice(_) => {}
-                // A partial list of executions would look like fills that never happened.
-                SubscriptionItem::Gap(gap) => {
-                    return Err(BrokerError::Disconnected(format!(
-                        "the execution list was interrupted ({gap:?}); try again"
-                    )));
-                }
-            }
-        }
-        let known = self
-            .commissions
-            .lock()
-            .map(|c| c.clone())
-            .unwrap_or_default();
-        let now = Self::now();
-        Ok(executions
-            .iter()
-            .filter(|e| e.contract.security_type == Some(ibapi::contracts::SecurityType::Stock))
-            .map(|e| {
-                let id = &e.execution.execution_id;
-                let commission = commissions.get(id).or_else(|| known.get(id)).copied();
-                map::fill(e, commission, now)
-            })
-            .filter(|f| f.time >= since)
-            .collect())
+        list_fills(
+            &self.client,
+            &self.account,
+            self.timeout,
+            &self.commissions,
+            since,
+        )
     }
 
     fn quote(&mut self, instrument: &Instrument) -> Result<Quote, BrokerError> {
@@ -1053,6 +1330,15 @@ mod tests {
     fn foreign_orders_get_a_perm_id_based_id() {
         assert_eq!(map::client_id("", 98765).as_str(), "ib-98765");
         assert_eq!(map::client_id("bk-x", 98765).as_str(), "bk-x");
+    }
+
+    #[test]
+    fn orders_of_different_clients_are_told_apart() {
+        // IB numbers orders per client id, and hand-placed TWS orders all have id 0.
+        assert_ne!(map::order_key(17, 5, 100), map::order_key(18, 5, 200));
+        assert_ne!(map::order_key(0, 0, 100), map::order_key(0, 0, 200));
+        // The perm id can arrive after the order does.
+        assert_eq!(map::order_key(17, 5, 0), map::order_key(17, 5, 100));
     }
 
     #[test]

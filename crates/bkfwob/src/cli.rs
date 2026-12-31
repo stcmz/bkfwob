@@ -119,6 +119,11 @@ pub const WATCH_AFTER_HELP: &str = "\
 Tokens: orders | fills | account (any combination; default all), and a format.
 Streams broker events, journaling each, until interrupted. A reconnect triggers reconciliation.
 
+On IBKR it connects as [ibkr] master_client_id (default 18), so other commands keep working
+beside it. Set that number as the Master API client ID in Gateway/TWS (Configure > API >
+Settings); otherwise watch sees no orders placed by other client ids. IBKR sends no `account`
+events yet.
+
 Examples:
   bkfwob watch
   bkfwob watch fills jsonl";
@@ -171,7 +176,8 @@ pub struct Cli {
     /// IB Gateway/TWS port. Overrides [ibkr] port (default 4002 paper, 4001 live).
     #[arg(long, global = true)]
     pub port: Option<u16>,
-    /// IB API client id. Overrides [ibkr] client_id (default 17).
+    /// IB API client id. Overrides [ibkr] client_id (default 17), or for `watch`
+    /// master_client_id (default 18).
     #[arg(long, global = true)]
     pub client_id: Option<i32>,
     /// Account id, for logins with several. Overrides [ibkr] account.
@@ -396,11 +402,14 @@ impl Cli {
         }
         if let Some(id) = self.client_id {
             config.ibkr.client_id = id;
+        } else if matches!(self.command, Command::Watch(_)) {
+            config.ibkr.client_id = config.ibkr.master_client_id;
         }
         if let Some(account) = &self.account {
             config.ibkr.account = Some(account.clone());
         }
-        let target = Target::resolve(config, common.kind, common.mode, self.state.as_deref())?;
+        let mut target = Target::resolve(config, common.kind, common.mode, self.state.as_deref())?;
+        target.watch = matches!(self.command, Command::Watch(_));
         Ok((target, source))
     }
 

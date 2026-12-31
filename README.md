@@ -40,7 +40,7 @@ bkfwob modify bk-20261005-0007 lmt:184.90
 bkfwob cancel ID... | all [SYMBOL...]
 bkfwob flatten AAPL | all                  cancel, then close at market; works while halted
 bkfwob reconcile
-bkfwob watch [orders|fills|account]
+bkfwob watch [orders|fills|account]        live events; runs beside the other commands
 bkfwob halt [REASON...] | resume           kill switch for every bkfwob process
 ```
 
@@ -94,6 +94,10 @@ IB's `orderRef`, which is how an order of unknown fate is found again. Paper or 
 from the account id (`DU…` or `DF…` is paper), never from the port. Market orders outside regular hours,
 notional quantities and fractional shares are refused up front. Quotes carry the last trade's
 time, so on a closed market a market order is refused as stale.
+
+IB allows one connection per client id, so `watch` connects with its own, `master_client_id` (18 by
+default). Set the same number as "Master API client ID" in Gateway/TWS (Configure > API > Settings);
+without that IB does not send it the orders other client ids place.
 
 The opt-in paper suite: `BKFWOB_IBKR_PAPER=1 cargo test -p bkfwob --test ibkr_paper --
 --ignored --test-threads=1`.

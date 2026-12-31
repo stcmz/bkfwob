@@ -84,6 +84,8 @@ pub struct Target {
     pub kind: BrokerKind,
     pub mode: Mode,
     pub state_root: PathBuf,
+    /// Report every client's orders, not only this connection's (`watch`).
+    pub watch: bool,
 }
 
 impl Target {
@@ -111,6 +113,7 @@ impl Target {
             kind: kind.unwrap_or(config.broker.kind),
             mode: configured,
             state_root,
+            watch: false,
             config,
         })
     }
@@ -149,6 +152,7 @@ impl Target {
             BrokerKind::Ibkr => AnyBroker::Ibkr(Box::new(crate::ibkr::IbkrBroker::connect(
                 &self.config.ibkr,
                 self.mode,
+                self.watch,
             )?)),
             #[cfg(not(feature = "ibkr"))]
             BrokerKind::Ibkr => bail!("this build has no ibkr adapter (feature `ibkr`)"),

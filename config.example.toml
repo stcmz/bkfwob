@@ -18,6 +18,9 @@ mode = "paper"  # paper | live. Live also requires BKFWOB_LIVE=1 in the environm
 host = "127.0.0.1"
 # port = 4002   # default by mode: Gateway 4002 paper / 4001 live (TWS: 7497 / 7496)
 client_id = 17  # keep stable: IB only lets the placing client id modify or cancel an order
+master_client_id = 18  # `bkfwob watch` connects with this one. Set the same number as "Master
+                       # API client ID" in Gateway/TWS (Configure > API > Settings), or watch
+                       # sees no orders placed by other client ids
 # account = "DU1234567"  # needed when the login has several accounts
 timeout_secs = 10        # wait this long for IB's answer before an order's fate is `unknown`
 

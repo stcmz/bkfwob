@@ -4,7 +4,8 @@
 //! BKFWOB_IBKR_PAPER=1 cargo test -p bkfwob --test ibkr_paper -- --ignored --test-threads=1
 //! ```
 //!
-//! Needs the gateway on 127.0.0.1:4002 (or `BKFWOB_IBKR_PORT`) with "Read-Only API" unticked.
+//! Needs the gateway on 127.0.0.1:4002 (or `BKFWOB_IBKR_PORT`) with "Read-Only API" unticked and
+//! "Master API client ID" set to 18.
 //! Every order is a GTC limit buy far below the market, so it cannot fill, and it is cancelled
 //! before the test ends. bkfwob's own mode check refuses to run if the account is not a `DU…`
 //! paper account.
@@ -91,6 +92,39 @@ fn a_resting_order_is_placed_found_modified_and_cancelled() {
     assert!(!ib.ok(&["orders", "jsonl"]).contains(&id));
     let report = json(&ib.ok(&["reconcile", "jsonl"]));
     assert_eq!(report["halted"], false, "{report}");
+}
+
+#[test]
+#[ignore = "needs an IB paper gateway whose Master API client ID is 18; see the module docs"]
+fn watch_runs_beside_trading_and_sees_its_orders() {
+    if !enabled() {
+        return;
+    }
+    let ib = Paper::new();
+    let log = ib.dir.path().join("watch.jsonl");
+    let mut watch = Command::new(env!("CARGO_BIN_EXE_bkfwob"))
+        .args(["watch", "orders", "jsonl"])
+        .env("BKFWOB_STATE", ib.dir.path().join("state"))
+        .env("BKFWOB_CONFIG", ib.dir.path().join("config.toml"))
+        .env_remove("BKFWOB_LIVE")
+        .stdin(Stdio::null())
+        .stdout(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    let result = std::panic::catch_unwind(|| {
+        let placed = json(&ib.ok(&["buy", "AAPL", "1", "lmt:5", "gtc", "jsonl"]));
+        let id = placed["client_id"].as_str().unwrap().to_string();
+        ib.ok(&["cancel", &id]);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        id
+    });
+    watch.kill().unwrap();
+    watch.wait().unwrap();
+    let seen = std::fs::read_to_string(&log).unwrap();
+    let id = result.unwrap();
+    assert!(seen.contains(&id), "watch did not report {id}: {seen}");
+    assert!(seen.contains("cancelled"), "{seen}");
 }
 
 #[test]
