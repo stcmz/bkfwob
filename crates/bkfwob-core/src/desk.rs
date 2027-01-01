@@ -337,10 +337,10 @@ impl<B: Broker> Desk<B> {
                 }
             }
         };
-        let quote = match self.broker.quote(&spec.instrument) {
-            Ok(q) => Some(q),
+        let (quote, no_quote) = match self.broker.quote(&spec.instrument) {
+            Ok(q) => (Some(q), None),
             Err(BrokerError::Disconnected(why)) => bail!(BrokerError::Disconnected(why)),
-            Err(_) => None,
+            Err(error) => (None, Some(error.to_string())),
         };
         let positions = self.broker.positions()?;
         let open = self.working_orders(except)?;
@@ -351,6 +351,7 @@ impl<B: Broker> Desk<B> {
         }
         let snapshot = Snapshot {
             quote: quote.as_ref(),
+            no_quote: no_quote.as_deref(),
             positions: &positions,
             terms: terms.as_ref(),
             fx,

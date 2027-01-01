@@ -281,7 +281,7 @@ pub fn fills(list: &[Fill]) -> Rows {
 }
 
 pub fn quotes(list: &[Quote]) -> Rows {
-    let mut rows = Rows::new(&["symbol", "bid", "ask", "last", "time"]);
+    let mut rows = Rows::new(&["symbol", "bid", "ask", "last", "close", "time"]);
     for q in list {
         rows.push(
             vec![
@@ -289,6 +289,7 @@ pub fn quotes(list: &[Quote]) -> Rows {
                 opt(q.bid),
                 opt(q.ask),
                 opt(q.last),
+                opt(q.close),
                 q.time.map(time).unwrap_or_default(),
             ],
             q,

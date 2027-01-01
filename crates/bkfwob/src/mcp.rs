@@ -708,8 +708,9 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Quote snapshots: bid, ask, last and the time of the last trade. An old \
-                       time means the market is closed or the symbol is not trading."
+        description = "Quote snapshots: bid, ask, last, the previous close and the time of the last \
+                       trade. An old time means the market is closed or the symbol is not trading. \
+                       With only `close` there is no live price: do not treat it as one."
     )]
     async fn bkfwob_quote(
         &self,

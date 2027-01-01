@@ -232,6 +232,8 @@ pub fn live_gate(configured: Mode, env: Option<&str>) -> Result<(), String> {
 #[derive(Debug, Clone)]
 pub struct Snapshot<'a> {
     pub quote: Option<&'a Quote>,
+    /// Why the broker gave no quote, when it said.
+    pub no_quote: Option<&'a str>,
     /// Every position in the account.
     pub positions: &'a [Position],
     /// What the broker says about the contract; `None` for a stock.
@@ -332,9 +334,16 @@ pub fn assess(limits: &Limits, spec: &OrderSpec, s: &Snapshot) -> Result<Assessm
     let quote_ref = s.quote.and_then(|q| q.reference(spec.side));
     let need_quote = |why: &str| {
         quote_ref.ok_or_else(|| {
+            let detail = match (s.no_quote, s.quote.and_then(|q| q.close)) {
+                (Some(error), _) => error.to_string(),
+                (None, Some(close)) => {
+                    format!("the market may be closed (last close {close})")
+                }
+                (None, None) => "the broker sent none".into(),
+            };
             Refusal::new(
                 RefusalCode::QuoteUnavailable,
-                format!("no quote for {symbol}, needed {why}"),
+                format!("no live price for {symbol}, needed {why}: {detail}"),
             )
         })
     };
@@ -645,6 +654,7 @@ mod tests {
             bid: Some(bid),
             ask: Some(ask),
             last: Some((bid + ask) / 2.0),
+            close: None,
             time: Some(Timestamp::from_second(now().as_second() - age_secs).unwrap()),
         }
     }
@@ -699,6 +709,7 @@ mod tests {
             }
             let snapshot = Snapshot {
                 quote: self.quote.as_ref(),
+                no_quote: None,
                 positions: &positions,
                 terms: self.terms.as_ref(),
                 fx: self.fx,
@@ -838,6 +849,47 @@ mod tests {
             none.run(&spec(Side::Buy, 1.0, OrderKind::Stop { stop: 100.0 }))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn the_last_close_explains_a_refusal_but_never_prices_an_order() {
+        let closed = Quote {
+            bid: None,
+            ask: None,
+            last: None,
+            close: Some(457.31),
+            time: None,
+            ..quote(1.0, 1.0, 0)
+        };
+        let limits = Limits::default();
+        let snapshot = |quote, no_quote| Snapshot {
+            quote,
+            no_quote,
+            positions: &[],
+            terms: None,
+            fx: 1.0,
+            open_orders: &[],
+            charged_today: 0.0,
+            charge_floor: 0.0,
+            recent_submissions: 0,
+            now: now(),
+        };
+        for kind in [OrderKind::Market, OrderKind::Limit { limit: 457.0 }] {
+            let order = spec(Side::Buy, 1.0, kind);
+            let refusal = assess(&limits, &order, &snapshot(Some(&closed), None)).unwrap_err();
+            assert_eq!(refusal.code, RefusalCode::QuoteUnavailable);
+            assert!(refusal.detail.contains("last close 457.31"), "{refusal:?}");
+            let refusal = assess(
+                &limits,
+                &order,
+                &snapshot(None, Some("not subscribed (354)")),
+            )
+            .unwrap_err();
+            assert!(
+                refusal.detail.ends_with(": not subscribed (354)"),
+                "{refusal:?}"
+            );
+        }
     }
 
     #[test]

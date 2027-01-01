@@ -532,6 +532,7 @@ pub mod map {
             bid: None,
             ask: None,
             last: None,
+            close: None,
             time: None,
         };
         let mut delayed = false;
@@ -544,6 +545,7 @@ pub mod map {
                 TickType::Bid => &mut quote.bid,
                 TickType::Ask => &mut quote.ask,
                 TickType::Last => &mut quote.last,
+                TickType::Close | TickType::DelayedClose => &mut quote.close,
                 TickType::DelayedBid => {
                     delayed = true;
                     &mut quote.bid
@@ -619,6 +621,7 @@ pub mod map {
                 bid: None,
                 ask: None,
                 last: None,
+                close: None,
                 time: None,
             }),
             implied_volatility: greeks.and_then(|g| g.implied_volatility),
@@ -641,18 +644,24 @@ pub mod map {
     /// Its time is the **last trade's** time when IB sends it, not the moment the snapshot
     /// arrived: on a Sunday IB still returns Friday's bid and ask, and stamping them "now" would
     /// let the freshness guard wave a market order through a closed market. Without a trade time,
-    /// delayed data is stamped fifteen minutes old and live data now.
+    /// delayed data is stamped fifteen minutes old and live data now. With the market closed IB may
+    /// send only the previous close; that quote has no time.
     pub fn quote(instrument: &Instrument, ticks: &[TickTypes], now: Timestamp) -> Option<Quote> {
         let (mut quote, delayed, traded_at) = quote_parts(ticks);
-        if quote.bid.is_none() && quote.ask.is_none() && quote.last.is_none() {
-            return None;
-        }
         quote.instrument = instrument.clone();
+        if !is_live(&quote) {
+            return quote.close.is_some().then_some(quote);
+        }
         quote.time = traded_at.or_else(|| {
             let age = if delayed { 15 * 60 } else { 0 };
             now.checked_sub(jiff::SignedDuration::from_secs(age)).ok()
         });
         Some(quote)
+    }
+
+    /// Whether a quote has any price besides the previous close.
+    pub fn is_live(quote: &Quote) -> bool {
+        quote.bid.is_some() || quote.ask.is_some() || quote.last.is_some()
     }
 
     /// IB execution times come as `20261005 10:28:43 US/Eastern` (zone named) or
@@ -1844,17 +1853,20 @@ impl Broker for IbkrBroker {
             subscription.collect_until(wait, |ticks| map::quote_complete(instrument.kind, ticks));
         subscription.cancel();
         // A rejection (no market data permission, an unknown contract) ends the stream with an
-        // error; whatever arrived before it may still make a quote.
-        let ticks = match collected {
-            Ok(ticks) => ticks,
-            Err(partial) if !partial.rows.is_empty() => partial.rows,
-            Err(partial) => return Err(classify(partial.error, false)),
+        // error; live prices that arrived before it still make a quote, a mere close does not.
+        let (ticks, error) = match collected {
+            Ok(ticks) => (ticks, None),
+            Err(partial) => (partial.rows, Some(partial.error)),
         };
-        map::quote(instrument, &ticks, Self::now()).ok_or_else(|| {
-            BrokerError::Other(format!(
-                "no quote for {instrument} (market data permissions?)"
-            ))
-        })
+        let quote = map::quote(instrument, &ticks, Self::now());
+        match (quote, error) {
+            (Some(quote), None) => Ok(quote),
+            (Some(quote), Some(_)) if map::is_live(&quote) => Ok(quote),
+            (_, Some(error)) => Err(classify(error, false)),
+            (None, None) => Err(BrokerError::Other(format!(
+                "IB sent no prices for {instrument}"
+            ))),
+        }
     }
 
     fn place(&mut self, request: &OrderRequest) -> Result<Order, BrokerError> {
@@ -2325,6 +2337,18 @@ mod quote_tests {
         let live = [price(TickType::Bid, 100.0)];
         let q = map::quote(&Instrument::stock("X"), &live, now()).unwrap();
         assert_eq!(q.time, Some(now()));
+    }
+
+    /// What IB sends on a holiday. Without a time, nothing can take it for a current price.
+    #[test]
+    fn a_closed_market_still_shows_the_previous_close() {
+        for tick in [TickType::Close, TickType::DelayedClose] {
+            let ticks = [price(TickType::Bid, -1.0), price(tick, 457.31)];
+            let q = map::quote(&Instrument::stock("MSFT"), &ticks, now()).unwrap();
+            assert_eq!(q.instrument.symbol, "MSFT");
+            assert_eq!((q.close, q.time), (Some(457.31), None));
+            assert!(!map::is_live(&q));
+        }
     }
 
     #[test]

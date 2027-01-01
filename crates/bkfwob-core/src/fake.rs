@@ -120,6 +120,7 @@ impl FakeBroker {
             bid: Some(bid),
             ask: Some(ask),
             last: Some((bid + ask) / 2.0),
+            close: None,
             time: Some(self.clock.now()),
         };
         self.state.quotes.insert(symbol.into(), quote);
@@ -260,6 +261,7 @@ impl FakeBroker {
             bid: Some(mid - half),
             ask: Some(mid + half),
             last: Some(mid),
+            close: None,
             time: Some(self.clock.now()),
         }
     }

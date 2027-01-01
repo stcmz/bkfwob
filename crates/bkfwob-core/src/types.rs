@@ -542,13 +542,16 @@ pub struct Quote {
     pub ask: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<f64>,
+    /// The previous session's close: for display only, never a price to trade or value at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time: Option<Timestamp>,
 }
 
 impl Quote {
     /// The price an order on `side` would most plausibly trade at: the ask for a buy, the bid for
-    /// a sell, falling back to the last trade.
+    /// a sell, falling back to the last trade. Never the previous close.
     pub fn reference(&self, side: Side) -> Option<f64> {
         let touch = match side {
             Side::Buy => self.ask,
@@ -612,6 +615,7 @@ mod tests {
             bid: Some(99.0),
             ask: Some(101.0),
             last: Some(100.0),
+            close: Some(90.0),
             time: None,
         };
         assert_eq!(quote.reference(Side::Buy), Some(101.0));
@@ -626,6 +630,11 @@ mod tests {
             Some(100.0),
             "falls back to last"
         );
+        let only_close = Quote {
+            last: None,
+            ..closed
+        };
+        assert_eq!(only_close.reference(Side::Buy), None);
     }
 
     #[test]
