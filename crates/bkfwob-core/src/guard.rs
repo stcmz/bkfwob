@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::clock::exchange_date;
 use crate::contract::{ContractTerms, Name};
+use crate::margin::MarginCheck;
 use crate::refusal::{Refusal, RefusalCode};
 use crate::types::{
     AssetKind, Instrument, Mode, Order, OrderKind, OrderSpec, Position, Qty, Quote, Side, Trail,
@@ -40,6 +41,9 @@ pub struct Limits {
     pub collar_pct: f64,
     /// Market orders need a quote at most this old.
     pub quote_max_age_secs: i64,
+    /// Largest share of equity that may be tied up as initial margin once this order and every
+    /// other working order has filled, in percent. 0 disables. Not for a cash account.
+    pub max_margin_pct: f64,
     /// Whether a sell may exceed the position (open a short).
     pub allow_short: bool,
     /// If non-empty, only these symbols may be traded.
@@ -200,6 +204,7 @@ impl Default for Limits {
             orders_per_minute: 10,
             collar_pct: 5.0,
             quote_max_age_secs: 60,
+            max_margin_pct: 50.0,
             allow_short: false,
             symbols: Vec::new(),
             deny: Vec::new(),
@@ -248,6 +253,8 @@ pub struct Snapshot<'a> {
     /// For a modify: what the order was already charged; the charge never shrinks.
     pub charge_floor: f64,
     pub recent_submissions: usize,
+    /// The cash, in a cash account; `None` where the account may borrow.
+    pub cash_only: Option<f64>,
     pub now: Timestamp,
 }
 
@@ -260,6 +267,12 @@ pub struct Assessment {
     pub est_notional: f64,
     /// Shares, contracts, or units of a pair's base currency.
     pub est_shares: f64,
+    /// Whether it only shrinks a position, which exempts it from the size and margin limits.
+    #[serde(default)]
+    pub reducing: bool,
+    /// The broker's figures, for an order that opens something.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin: Option<MarginCheck>,
 }
 
 fn refuse<T>(code: RefusalCode, detail: String) -> Result<T, Refusal> {
@@ -302,6 +315,43 @@ fn covering_shares(s: &Snapshot, underlying: &str, except: Option<&str>) -> f64 
             (sells - held(s.positions, &i.symbol)).max(0.0) * i.multiplier
         })
         .fold(0.0, |a, b| a + b)
+}
+
+/// Cash already spoken for: by puts sold, which may have to buy at their strike, and by working
+/// orders that buy or sell more of them.
+fn cash_tied_up(s: &Snapshot) -> f64 {
+    let strike = |i: &Instrument| match i.name() {
+        Some(Name::Option {
+            strike,
+            call: false,
+            ..
+        }) => Some(strike),
+        _ => None,
+    };
+    let puts = s.positions.iter().filter_map(|p| {
+        strike(&p.instrument).map(|k| (-p.qty).max(0.0) * k * p.instrument.multiplier)
+    });
+    let orders = s
+        .open_orders
+        .iter()
+        .filter(|o| o.status.is_live())
+        .map(|o| {
+            let spec = &o.spec;
+            let price = match spec.side {
+                Side::Buy => match spec.kind {
+                    OrderKind::Stop { stop } => Some(stop),
+                    kind => kind.limit_price(),
+                },
+                Side::Sell if held(s.positions, &spec.instrument.symbol) > 0.0 => None,
+                Side::Sell => strike(&spec.instrument),
+            };
+            let left = match spec.qty {
+                Qty::Shares(q) => (q - o.filled_qty).max(0.0) * price.unwrap_or(0.0),
+                Qty::Notional(v) => v,
+            };
+            left * spec.instrument.multiplier
+        });
+    puts.chain(orders).fold(0.0, |a, b| a + b)
 }
 
 /// The market price a limit is collared against, and how far through it may be.
@@ -468,6 +518,7 @@ pub fn assess(limits: &Limits, spec: &OrderSpec, s: &Snapshot) -> Result<Assessm
     // exit from *both* executing — the live version of the orphaned-stop short.
     let available = position.max(0.0);
     let committed_sells = same_side + est_shares;
+    let mut uncovered = false;
     if spec.side == Side::Sell {
         if kind == AssetKind::Option {
             // Everything this contract would be short, including what already is.
@@ -478,6 +529,7 @@ pub fn assess(limits: &Limits, spec: &OrderSpec, s: &Snapshot) -> Result<Assessm
                     - working_shares(s.open_orders, underlying, Side::Sell, reference)
                     - covering_shares(s, underlying, Some(symbol));
                 let covered = instrument.is_call() && short * instrument.multiplier <= free + 1e-9;
+                uncovered = !covered;
                 if !covered && !limits.option.allow_naked_options {
                     return refuse(
                         RefusalCode::NakedOption,
@@ -520,6 +572,38 @@ pub fn assess(limits: &Limits, spec: &OrderSpec, s: &Snapshot) -> Result<Assessm
                     ),
                 );
             }
+        }
+    }
+
+    // The broker would refuse these too; here the reason is plain and nothing is asked.
+    if let Some(cash) = s.cash_only
+        && !reducing
+        && matches!(kind, AssetKind::Stock | AssetKind::Option)
+    {
+        let what = match (spec.side, kind) {
+            (Side::Sell, AssetKind::Stock) => Some("selling short"),
+            (Side::Sell, _) if uncovered && instrument.is_call() => Some("an uncovered call"),
+            _ => None,
+        };
+        if let Some(what) = what {
+            return refuse(
+                RefusalCode::CashAccount,
+                format!(
+                    "{what} needs a margin account; this is a cash account ([broker] account_type)"
+                ),
+            );
+        }
+        let free = cash - cash_tied_up(s);
+        // A put sold is charged at its strike above.
+        if (spec.side == Side::Buy || uncovered) && est_notional > free + 1e-9 {
+            return refuse(
+                RefusalCode::CashAccount,
+                format!(
+                    "needs {est_notional:.2} in cash and {:.2} is free; a cash account cannot \
+                     borrow the rest",
+                    free.max(0.0)
+                ),
+            );
         }
     }
 
@@ -634,6 +718,8 @@ pub fn assess(limits: &Limits, spec: &OrderSpec, s: &Snapshot) -> Result<Assessm
         reference_price: reference,
         est_notional,
         est_shares,
+        reducing,
+        margin: None,
     })
 }
 
@@ -678,6 +764,7 @@ mod tests {
         open: Vec<Order>,
         charged: f64,
         recent: usize,
+        cash: Option<f64>,
         /// Positions in anything but the order's own symbol.
         others: Vec<Position>,
         terms: Option<ContractTerms>,
@@ -693,6 +780,7 @@ mod tests {
                 open: Vec::new(),
                 charged: 0.0,
                 recent: 0,
+                cash: None,
                 others: Vec::new(),
                 terms: None,
                 fx: 1.0,
@@ -717,6 +805,7 @@ mod tests {
                 charged_today: self.charged,
                 charge_floor: 0.0,
                 recent_submissions: self.recent,
+                cash_only: self.cash,
                 now: now(),
             };
             assess(&self.limits, spec, &snapshot).map_err(|r| r.code)
@@ -872,6 +961,7 @@ mod tests {
             charged_today: 0.0,
             charge_floor: 0.0,
             recent_submissions: 0,
+            cash_only: None,
             now: now(),
         };
         for kind in [OrderKind::Market, OrderKind::Limit { limit: 457.0 }] {

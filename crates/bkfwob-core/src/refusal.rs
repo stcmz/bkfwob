@@ -43,6 +43,14 @@ pub enum RefusalCode {
     /// The order is finished and cannot be changed.
     NotWorking,
     UnknownOrder,
+    /// A cash account cannot borrow for this.
+    CashAccount,
+    /// Too much of the equity would be tied up as margin.
+    MarginLimit,
+    /// The broker did not say what margin the order needs.
+    MarginUnknown,
+    /// The broker, asked beforehand, would reject the order.
+    BrokerWouldReject,
 }
 
 impl fmt::Display for RefusalCode {

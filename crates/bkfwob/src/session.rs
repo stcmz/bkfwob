@@ -11,6 +11,7 @@ use bkfwob_core::contract::{ChainQuery, ContractTerms, OptionChain};
 use bkfwob_core::desk::Desk;
 use bkfwob_core::fake::FakeBroker;
 use bkfwob_core::guard::{LIVE_ENV, live_gate};
+use bkfwob_core::margin::MarginChange;
 use bkfwob_core::state::StateDir;
 use bkfwob_core::types::{
     Account, ClientOrderId, Fill, Instrument, Mode, Order, OrderRequest, OrderSpec, Position, Quote,
@@ -73,6 +74,9 @@ impl Broker for AnyBroker {
     }
     fn known_client_ids(&mut self) -> Result<Vec<ClientOrderId>, BrokerError> {
         each!(self, b => b.known_client_ids())
+    }
+    fn margin(&mut self, spec: &OrderSpec) -> Result<MarginChange, BrokerError> {
+        each!(self, b => b.margin(spec))
     }
     fn place(&mut self, request: &OrderRequest) -> Result<Order, BrokerError> {
         each!(self, b => b.place(request))
@@ -157,6 +161,7 @@ impl Target {
         if self.mode == Mode::Live {
             fake.set_mode(Mode::Live, "FAKE-LIVE");
         }
+        fake.set_account_type(self.config.broker.account_type);
         Ok(fake)
     }
 
@@ -187,7 +192,8 @@ impl Target {
             (None, BrokerKind::Ibkr) => bail!("this build has no ibkr adapter (feature `ibkr`)"),
             (None, BrokerKind::Alpaca) => bail!("the alpaca adapter is not built yet"),
         };
-        let mut desk = Desk::open(broker, state, self.config.limits.clone(), clock)?;
+        let mut desk = Desk::open(broker, state, self.config.limits.clone(), clock)?
+            .with_account_type(self.config.broker.account_type);
         let account = desk
             .verify_mode(self.mode)
             .with_context(|| format!("connecting to {}", self.kind))?;

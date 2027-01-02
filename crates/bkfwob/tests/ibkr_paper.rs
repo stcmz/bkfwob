@@ -244,3 +244,18 @@ fn contracts_of_every_kind_are_found_and_a_pair_can_rest() {
     assert!(open.contains(&id), "{open}");
     assert!(!ib.ok(&["orders"]).contains(&id));
 }
+
+#[test]
+#[ignore = "needs an IB paper gateway; see the module docs"]
+fn a_preview_carries_ibs_margin_and_leaves_no_order_behind() {
+    if !enabled() {
+        return;
+    }
+    let ib = Paper::new();
+    let account = json(&ib.ok(&["account", "jsonl"]));
+    assert!(account["margin"]["equity"].as_f64().unwrap() > 0.0);
+    let verdict = json(&ib.ok(&["buy", "AAPL", "1", "stp-lmt:900,901", "preview", "jsonl"]));
+    let margin = &verdict["assessment"]["margin"];
+    assert!(margin["initial_after"].as_f64().unwrap() > 0.0, "{verdict}");
+    assert!(!ib.ok(&["orders", "all", "jsonl"]).contains("what-if"));
+}

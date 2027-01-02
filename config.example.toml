@@ -13,6 +13,9 @@ kind = "ibkr"   # ibkr | fake  (alpaca is reserved; its adapter is not built yet
 mode = "paper"  # paper | live. Live also requires BKFWOB_LIVE=1 in the environment, and the
                 # account the broker reports must actually be live (IB paper accounts are DU...
                 # or DF...; a paper config pointed at any other account is refused).
+account_type = "margin"  # cash | margin | portfolio-margin: what the account is at the broker. The
+                # broker works out the margin by what it really is; this picks bkfwob's own rules.
+                # cash: no shorts or uncovered calls, and buying or selling a put takes free cash
 
 [ibkr]
 host = "127.0.0.1"
@@ -38,6 +41,9 @@ orders_per_minute = 10        # places plus modifies in any 60 seconds
 collar_pct = 5.0          # refuse a limit more than 5% through the market (a stop-limit's: through
                           # its stop); 0 disables
 quote_max_age_secs = 60   # market orders need a quote at most this old
+max_margin_pct = 50.0     # refuse an opening order if initial margin would then tie up more than this
+                          # share of equity, with every working order filled. 0 disables; not used
+                          # for a cash account
 allow_short = false       # a sell may not exceed the position (counting working sells)
 symbols = []              # non-empty: only these may be traded. A stock covers its options, and a
                           # future's root (`ES`) every month

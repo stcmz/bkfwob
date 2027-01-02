@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::broker::{Broker, BrokerError, BrokerEvent, Capabilities};
 use crate::clock::SharedClock;
 use crate::contract::{ContractTerms, Name, TickBand};
+use crate::margin::{AccountType, Margin, MarginChange};
 use crate::status::OrderStatus;
 use crate::types::{
     Account, AssetKind, ClientOrderId, Fill, Instrument, Mode, Order, OrderKind, OrderRequest,
@@ -35,6 +36,8 @@ pub enum Script {
     LoseReplyAfterAccept,
     /// The next `place` is lost in transit: the broker never sees it, and we time out.
     LoseRequest,
+    /// The next `margin` gets no answer.
+    NoMargin,
     /// The next call of any kind finds the connection down (until [`FakeBroker::reconnect`]).
     Disconnect,
 }
@@ -54,6 +57,8 @@ struct FakeState {
     next_exec: u64,
     next_broker_id: u64,
     auto_fill: bool,
+    #[serde(default)]
+    account_type: AccountType,
 }
 
 pub struct FakeBroker {
@@ -107,6 +112,10 @@ impl FakeBroker {
     pub fn set_mode(&mut self, mode: Mode, account_id: &str) {
         self.state.mode = mode;
         self.state.account_id = account_id.into();
+    }
+
+    pub fn set_account_type(&mut self, account_type: AccountType) {
+        self.state.account_type = account_type;
     }
 
     /// Whether market orders fill on placement. Off, every order rests until [`Self::fill`].
@@ -266,6 +275,65 @@ impl FakeBroker {
         }
     }
 
+    fn price(&self, instrument: &Instrument) -> f64 {
+        self.state
+            .quotes
+            .get(&instrument.symbol)
+            .and_then(|q| q.last)
+            .or_else(|| self.synthetic_quote(instrument).last)
+            .unwrap_or(0.0)
+    }
+
+    /// A rough stand-in for a broker's margin: Regulation T's percentages, a 15% move for
+    /// portfolio margin, everything in full for a cash account. It knows nothing of spreads or
+    /// covered calls, and asks as much to keep a position as to open it.
+    fn margin_of(&self, positions: &BTreeMap<String, Position>, cash: f64) -> Margin {
+        let kind = self.state.account_type;
+        let (mut needed, mut equity) = (0.0, cash);
+        for p in positions.values() {
+            let i = &p.instrument;
+            let price = self
+                .state
+                .quotes
+                .get(&i.symbol)
+                .and_then(|q| q.last)
+                .unwrap_or(p.avg_cost);
+            let value = p.qty * price * i.multiplier;
+            if let Some(Name::Option { call, strike, .. }) = i.name() {
+                let spot = self.price(&Instrument::stock(i.underlying.as_deref().unwrap_or("")));
+                let inside = |spot: f64| if call { spot - strike } else { strike - spot }.max(0.0);
+                let outside = if call { strike - spot } else { spot - strike }.max(0.0);
+                let each = match kind {
+                    AccountType::Cash => strike,
+                    AccountType::Margin => {
+                        let least = 0.1 * if call { spot } else { strike };
+                        price + (0.2 * spot - outside).max(least)
+                    }
+                    AccountType::PortfolioMargin => {
+                        price + inside(spot * if call { 1.15 } else { 0.85 })
+                    }
+                };
+                // Options held are paid for, and count for nothing.
+                needed += (-p.qty).max(0.0) * each * i.multiplier;
+                continue;
+            }
+            equity += value;
+            needed += value.abs()
+                * match (i.kind, kind) {
+                    (AssetKind::Future, _) => 0.1,
+                    (AssetKind::Forex, _) => 0.03,
+                    (_, AccountType::Cash) => 1.0,
+                    (_, AccountType::Margin) => 0.5,
+                    (_, AccountType::PortfolioMargin) => 0.15,
+                };
+        }
+        Margin {
+            initial: needed,
+            maintenance: needed,
+            equity,
+        }
+    }
+
     fn take_script(&mut self, pick: impl Fn(&Script) -> bool) -> Option<Script> {
         let index = self.state.script.iter().position(pick)?;
         self.state.script.remove(index)
@@ -345,6 +413,7 @@ impl Broker for FakeBroker {
             cash: self.state.cash,
             buying_power: self.state.cash.max(0.0),
             equity: self.state.cash + held,
+            margin: Some(self.margin_of(&self.state.positions, self.state.cash)),
         })
     }
 
@@ -414,6 +483,40 @@ impl Broker for FakeBroker {
         };
         terms.ticks = vec![TickBand { from: 0.0, step }];
         Ok(terms)
+    }
+
+    fn margin(&mut self, spec: &OrderSpec) -> Result<MarginChange, BrokerError> {
+        self.check_connection()?;
+        if self.take_script(|s| *s == Script::NoMargin).is_some() {
+            return Err(BrokerError::Other("no answer".into()));
+        }
+        let before = self.margin_of(&self.state.positions, self.state.cash);
+        let price = spec
+            .kind
+            .limit_price()
+            .unwrap_or_else(|| self.price(&spec.instrument));
+        let qty = match spec.qty {
+            Qty::Shares(q) => q,
+            Qty::Notional(v) => v / price,
+        } * spec.side.sign();
+        let mut positions = self.state.positions.clone();
+        positions
+            .entry(spec.instrument.symbol.clone())
+            .or_insert(Position {
+                instrument: spec.instrument.clone(),
+                qty: 0.0,
+                avg_cost: price,
+            })
+            .qty += qty;
+        let cash = self.state.cash - qty * price * spec.instrument.multiplier;
+        let after = self.margin_of(&positions, cash);
+        if after.initial > after.equity {
+            return Err(BrokerError::Rejected(format!(
+                "equity {:.2} is below the initial margin {:.2}",
+                after.equity, after.initial
+            )));
+        }
+        Ok(MarginChange { before, after })
     }
 
     fn place(&mut self, request: &OrderRequest) -> Result<Order, BrokerError> {

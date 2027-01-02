@@ -28,6 +28,7 @@ use crate::clock::{SharedClock, exchange_date};
 use crate::contract::{ChainQuery, ContractTerms, OptionChain};
 use crate::guard::{Assessment, Limits, Snapshot, assess};
 use crate::journal::{Entry, Journal};
+use crate::margin::{AccountType, MarginCheck};
 use crate::refusal::{Refusal, RefusalCode};
 use crate::state::{Halt, StateDir};
 use crate::status::OrderStatus;
@@ -54,6 +55,7 @@ pub struct Desk<B: Broker> {
     ids_synced: bool,
     /// The account's currency, once asked.
     currency: Option<String>,
+    account_type: AccountType,
 }
 
 /// A guardrail verdict on an order that has not been sent.
@@ -96,6 +98,52 @@ pub struct Reconciliation {
     pub halted: bool,
 }
 
+/// Without the broker's figure an order is not sent: a guess could be half the truth.
+fn margin_refusal<T>(error: BrokerError, whose: &str) -> Result<Result<T, Refusal>> {
+    match error {
+        BrokerError::Disconnected(_) => Err(error.into()),
+        BrokerError::Rejected(why) => Ok(Err(Refusal::new(
+            RefusalCode::BrokerWouldReject,
+            format!("asked about {whose}, the broker said: {why}"),
+        ))),
+        error => Ok(Err(Refusal::new(
+            RefusalCode::MarginUnknown,
+            format!("the broker did not say what margin {whose} needs: {error}"),
+        ))),
+    }
+}
+
+/// The working orders, with what is left of each, that do more than close a position.
+fn opening(positions: &[Position], open: &[Order]) -> Vec<Order> {
+    // What earlier orders on the same side leave of each position to close.
+    let mut left: BTreeMap<(String, bool), f64> = BTreeMap::new();
+    let mut out = Vec::new();
+    for order in open.iter().filter(|o| o.status.is_live()) {
+        let symbol = &order.spec.instrument.symbol;
+        let selling = order.spec.side == Side::Sell;
+        let Qty::Shares(qty) = order.spec.qty else {
+            out.push(order.clone());
+            continue;
+        };
+        let qty = (qty - order.filled_qty).max(0.0);
+        let closable = left.entry((symbol.clone(), selling)).or_insert_with(|| {
+            let held = positions
+                .iter()
+                .find(|p| p.instrument.symbol == *symbol)
+                .map_or(0.0, |p| p.qty);
+            if selling { held } else { -held }.max(0.0)
+        });
+        let closes = qty <= *closable + 1e-9;
+        *closable = (*closable - qty).max(0.0);
+        if !closes && qty > 0.0 {
+            let mut order = order.clone();
+            order.spec.qty = Qty::Shares(qty);
+            out.push(order);
+        }
+    }
+    out
+}
+
 fn refused(refusal: Refusal) -> anyhow::Error {
     anyhow::Error::new(refusal)
 }
@@ -115,6 +163,7 @@ impl<B: Broker> Desk<B> {
             grace: DEFAULT_GRACE,
             ids_synced: false,
             currency: None,
+            account_type: AccountType::default(),
         };
         desk.refresh()?;
         Ok(desk)
@@ -122,6 +171,11 @@ impl<B: Broker> Desk<B> {
 
     pub fn with_grace(mut self, grace: SignedDuration) -> Self {
         self.grace = grace;
+        self
+    }
+
+    pub fn with_account_type(mut self, account_type: AccountType) -> Self {
+        self.account_type = account_type;
         self
     }
 
@@ -141,6 +195,9 @@ impl<B: Broker> Desk<B> {
     }
     pub fn book(&self) -> &OrderBook {
         &self.book
+    }
+    pub fn account_type(&self) -> AccountType {
+        self.account_type
     }
     pub fn limits(&self) -> &Limits {
         &self.limits
@@ -349,6 +406,10 @@ impl<B: Broker> Desk<B> {
         if let Some(t) = except.and_then(|id| self.book.get(id)) {
             charged -= t.est_notional;
         }
+        let cash_only = match self.account_type {
+            AccountType::Cash => Some(self.broker.account()?.cash),
+            AccountType::Margin | AccountType::PortfolioMargin => None,
+        };
         let snapshot = Snapshot {
             quote: quote.as_ref(),
             no_quote: no_quote.as_deref(),
@@ -361,9 +422,53 @@ impl<B: Broker> Desk<B> {
             recent_submissions: self
                 .book
                 .submissions_within(now, SignedDuration::from_secs(60)),
+            cash_only,
             now,
         };
-        Ok(assess(&self.limits, spec, &snapshot))
+        let mut assessment = match assess(&self.limits, spec, &snapshot) {
+            Ok(a) => a,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        // Last, because it asks the broker most. Getting out is never held up by margin.
+        if !assessment.reducing {
+            match self.check_margin(spec, &positions, &open)? {
+                Ok(check) => assessment.margin = Some(check),
+                Err(refusal) => return Ok(Err(refusal)),
+            }
+        }
+        Ok(Ok(assessment))
+    }
+
+    /// The margin with `spec` and every other opening order filled, if it is within the limit.
+    fn check_margin(
+        &mut self,
+        spec: &OrderSpec,
+        positions: &[Position],
+        open: &[Order],
+    ) -> Result<Result<MarginCheck, Refusal>> {
+        let order = match self.broker.margin(spec) {
+            Ok(change) => change,
+            Err(error) => return margin_refusal(error, "this order"),
+        };
+        let mut working = Vec::new();
+        for other in opening(positions, open) {
+            match self.broker.margin(&other.spec) {
+                Ok(change) => working.push(change),
+                Err(error) => {
+                    return margin_refusal(
+                        error,
+                        &format!("the working order {}", other.client_id),
+                    );
+                }
+            }
+        }
+        let check = MarginCheck::new(&order, &working);
+        let max_pct = match self.account_type {
+            // Everything is paid in full, so "margin" there is only what is invested.
+            AccountType::Cash => 0.0,
+            AccountType::Margin | AccountType::PortfolioMargin => self.limits.max_margin_pct,
+        };
+        Ok(check.within(&order, max_pct).map(|()| check))
     }
 
     /// The guardrail verdict on `spec`, without sending or journaling anything.

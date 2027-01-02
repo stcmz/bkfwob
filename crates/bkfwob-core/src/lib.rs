@@ -12,6 +12,7 @@ pub mod desk;
 pub mod fake;
 pub mod guard;
 pub mod journal;
+pub mod margin;
 pub mod refusal;
 pub mod state;
 pub mod status;

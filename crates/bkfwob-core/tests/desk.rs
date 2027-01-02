@@ -8,6 +8,7 @@ use bkfwob_core::clock::ManualClock;
 use bkfwob_core::desk::{Desk, broker_error_of, refusal_of};
 use bkfwob_core::fake::{FakeBroker, Script};
 use bkfwob_core::guard::Limits;
+use bkfwob_core::margin::AccountType;
 use bkfwob_core::refusal::RefusalCode;
 use bkfwob_core::state::StateDir;
 use bkfwob_core::status::OrderStatus;
@@ -476,6 +477,12 @@ impl Broker for Spy {
     fn quote(&mut self, instrument: &Instrument) -> Result<bkfwob_core::types::Quote, BrokerError> {
         self.inner.quote(instrument)
     }
+    fn margin(
+        &mut self,
+        spec: &OrderSpec,
+    ) -> Result<bkfwob_core::margin::MarginChange, BrokerError> {
+        self.inner.margin(spec)
+    }
     fn place(
         &mut self,
         request: &bkfwob_core::types::OrderRequest,
@@ -567,4 +574,187 @@ fn a_fresh_state_directory_does_not_reuse_ids_the_account_has_seen() {
     let mut fresh = Desk::open(broker, state, Limits::default(), r.clock.clone()).unwrap();
     let third = fresh.place(&limit_buy(1.0)).unwrap();
     assert_eq!(third.client_id.as_str(), "bk-20261005-0003");
+}
+
+// ----- margin ---------------------------------------------------------------------------------
+
+/// 10,000 in cash, room in every other limit.
+fn margin_rig(account_type: AccountType, max_margin_pct: f64) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::new("2026-10-05T14:00:00Z".parse().unwrap());
+    let mut broker = FakeBroker::new(clock.clone(), 10_000.0);
+    broker.set_account_type(account_type);
+    broker.set_quote("AAPL", 99.99, 100.01);
+    broker.set_quote("AAPL270115P00090000", 2.0, 2.02);
+    broker.set_quote("AAPL270115C00110000", 2.0, 2.02);
+    let mut limits = Limits {
+        max_order_notional: 1e6,
+        max_daily_notional: 1e6,
+        max_position_value: 1e6,
+        allow_short: true,
+        max_margin_pct,
+        ..Limits::default()
+    };
+    limits.option.max_order_notional = 1e6;
+    limits.option.max_daily_notional = 1e6;
+    limits.option.allow_naked_options = true;
+    let state = StateDir::open(dir.path(), "fake-paper").unwrap();
+    let desk = Desk::open(broker, state, limits, clock.clone())
+        .unwrap()
+        .with_account_type(account_type);
+    Rig { dir, clock, desk }
+}
+
+fn of(symbol: &str, side: Side, qty: f64, limit: f64) -> OrderSpec {
+    OrderSpec::new(
+        Instrument::parse(symbol).unwrap(),
+        side,
+        Qty::Shares(qty),
+        OrderKind::Limit { limit },
+    )
+}
+
+#[test]
+fn an_order_over_the_margin_limit_is_not_sent() {
+    let mut r = margin_rig(AccountType::Margin, 50.0);
+    // Half of 9,900 is 4,950: within. 11,000 takes 5,500: over.
+    let fits = r.desk.preview(&of("AAPL", Side::Buy, 99.0, 100.0)).unwrap();
+    let margin = fits.assessment.unwrap().margin.unwrap();
+    assert!((margin.used_pct_after - 49.5).abs() < 0.1, "{margin:?}");
+    let error = r
+        .desk
+        .place(&of("AAPL", Side::Buy, 110.0, 100.0))
+        .unwrap_err();
+    assert_eq!(code(error), RefusalCode::MarginLimit);
+    let error = r
+        .desk
+        .place(&of("AAPL", Side::Sell, 110.0, 100.0))
+        .unwrap_err();
+    assert_eq!(code(error), RefusalCode::MarginLimit);
+    assert_eq!(r.fake().order_count(), 0);
+}
+
+/// Each would pass alone, and the broker does not count the first while it works.
+#[test]
+fn working_orders_use_up_the_margin_limit() {
+    let mut r = margin_rig(AccountType::Margin, 50.0);
+    r.desk.place(&of("AAPL", Side::Buy, 60.0, 99.0)).unwrap();
+    let error = r
+        .desk
+        .place(&of("AAPL", Side::Buy, 60.0, 99.0))
+        .unwrap_err();
+    assert_eq!(code(error), RefusalCode::MarginLimit);
+}
+
+#[test]
+fn a_protective_stop_is_not_counted_as_opening() {
+    let mut r = margin_rig(AccountType::Margin, 50.0);
+    r.fake().set_position("AAPL", 50.0, 100.0);
+    let stop = order(Side::Sell, 50.0, OrderKind::Stop { stop: 90.0 });
+    let placed = r.desk.preview(&stop).unwrap().assessment.unwrap();
+    assert!(placed.reducing && placed.margin.is_none());
+    r.desk.place(&stop).unwrap();
+    let next = r.desk.preview(&of("AAPL", Side::Buy, 10.0, 100.0)).unwrap();
+    assert_eq!(next.assessment.unwrap().margin.unwrap().working_orders, 0.0);
+}
+
+#[test]
+fn closing_works_without_margin_figures_and_over_the_limit() {
+    let mut r = margin_rig(AccountType::Margin, 5.0);
+    r.fake().set_position("AAPL", -50.0, 100.0);
+    r.fake().script(Script::NoMargin);
+    r.desk.place(&of("AAPL", Side::Buy, 50.0, 100.0)).unwrap();
+}
+
+#[test]
+fn an_order_of_unknown_margin_is_not_sent() {
+    let mut r = margin_rig(AccountType::Margin, 50.0);
+    r.fake().script(Script::NoMargin);
+    let error = r.desk.place(&limit_buy(1.0)).unwrap_err();
+    assert_eq!(code(error), RefusalCode::MarginUnknown);
+    assert_eq!(r.fake().order_count(), 0);
+}
+
+#[test]
+fn an_order_the_broker_would_reject_is_not_sent_even_with_the_limit_off() {
+    let mut r = margin_rig(AccountType::Margin, 0.0);
+    let error = r
+        .desk
+        .place(&of("AAPL", Side::Buy, 250.0, 100.0))
+        .unwrap_err();
+    assert_eq!(code(error), RefusalCode::BrokerWouldReject);
+    assert_eq!(r.fake().order_count(), 0);
+}
+
+#[test]
+fn a_larger_working_order_is_checked_for_margin_too() {
+    let mut r = margin_rig(AccountType::Margin, 50.0);
+    let placed = r.desk.place(&of("AAPL", Side::Buy, 60.0, 99.0)).unwrap();
+    let to = |qty| OrderChange {
+        qty: Some(Qty::Shares(qty)),
+        kind: None,
+    };
+    // Itself is not counted twice.
+    r.desk.modify(&placed.client_id, &to(90.0)).unwrap();
+    let error = r.desk.modify(&placed.client_id, &to(120.0)).unwrap_err();
+    assert_eq!(code(error), RefusalCode::MarginLimit);
+}
+
+#[test]
+fn account_types_ask_for_different_margin() {
+    let used = |kind| {
+        let mut r = margin_rig(kind, 0.0);
+        let sale = of("AAPL270115P00090000", Side::Sell, 1.0, 2.0);
+        let seen = r.desk.preview(&sale).unwrap();
+        seen.assessment.unwrap().margin.unwrap().initial_after
+    };
+    let (cash, margin, portfolio) = (
+        used(AccountType::Cash),
+        used(AccountType::Margin),
+        used(AccountType::PortfolioMargin),
+    );
+    assert!(
+        cash > margin && margin > portfolio,
+        "{cash} {margin} {portfolio}"
+    );
+}
+
+#[test]
+fn a_cash_account_cannot_borrow() {
+    let mut r = margin_rig(AccountType::Cash, 50.0);
+    let mut verdict = |spec: OrderSpec| r.desk.preview(&spec).unwrap().refusal.map(|x| x.code);
+    let no = Some(RefusalCode::CashAccount);
+    assert_eq!(verdict(of("AAPL", Side::Sell, 1.0, 100.0)), no, "short");
+    assert_eq!(verdict(of("AAPL270115C00110000", Side::Sell, 1.0, 2.0)), no);
+    assert_eq!(
+        verdict(of("AAPL", Side::Buy, 101.0, 100.0)),
+        no,
+        "over cash"
+    );
+    // The margin limit is for borrowing: nearly all of the cash may be spent.
+    assert_eq!(verdict(of("AAPL", Side::Buy, 99.0, 100.0)), None);
+    // One put at 90 is covered by 9,000 in cash; two are not.
+    let put = |n| of("AAPL270115P00090000", Side::Sell, n, 2.0);
+    assert_eq!(verdict(put(1.0)), None);
+    assert_eq!(verdict(put(2.0)), no);
+}
+
+#[test]
+fn cash_behind_a_sold_put_or_a_working_buy_is_spoken_for() {
+    let mut r = margin_rig(AccountType::Cash, 50.0);
+    r.fake().set_position("AAPL270115P00090000", -1.0, 2.0);
+    let refusal = r.desk.preview(&of("AAPL", Side::Buy, 11.0, 100.0)).unwrap();
+    assert_eq!(refusal.refusal.unwrap().code, RefusalCode::CashAccount);
+    assert!(
+        r.desk
+            .preview(&of("AAPL", Side::Buy, 9.0, 100.0))
+            .unwrap()
+            .refusal
+            .is_none()
+    );
+
+    let mut r = margin_rig(AccountType::Cash, 50.0);
+    r.desk.place(&of("AAPL", Side::Buy, 60.0, 99.0)).unwrap();
+    let refusal = r.desk.preview(&of("AAPL", Side::Buy, 60.0, 99.0)).unwrap();
+    assert_eq!(refusal.refusal.unwrap().code, RefusalCode::CashAccount);
 }

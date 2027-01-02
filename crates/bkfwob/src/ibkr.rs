@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use bkfwob_core::broker::{Broker, BrokerError, BrokerEvent, Capabilities};
 use bkfwob_core::clock::exchange_date;
 use bkfwob_core::contract::{ChainQuery, ContractTerms, Name, OptionChain, OptionQuote};
+use bkfwob_core::margin::{Margin, MarginChange};
 use bkfwob_core::types::{
     Account, AssetKind, ClientOrderId, Fill, Instrument, Mode, Order, OrderRequest, OrderSpec,
     Position, Quote, Tif,
@@ -40,7 +41,7 @@ use ibapi::client::blocking::Client;
 use ibapi::contracts::{Contract, ContractDetails, SecurityType};
 use ibapi::orders::{
     ApiOnly, AutoBind, CancelOrder, CompletedOrder, ExecutionFilter, Executions, OrderData,
-    OrderUpdate, Orders, PlaceOrder,
+    OrderState, OrderUpdate, Orders, PlaceOrder,
 };
 use ibapi::subscriptions::SubscriptionItem;
 use jiff::Timestamp;
@@ -748,6 +749,14 @@ fn random_client_id() -> i32 {
     ANY_CLIENT_ID.start + i32::try_from(random % span).unwrap_or(0)
 }
 
+/// The `orderRef` of a question about margin.
+const WHAT_IF: &str = "bk-what-if";
+
+/// IB sends the answer to such a question down the order stream as well, as if it were an order.
+fn is_what_if(order: &ibapi::orders::Order) -> bool {
+    order.what_if || order.order_ref == WHAT_IF
+}
+
 /// A clone shares the connection.
 #[derive(Clone)]
 pub struct IbkrBroker {
@@ -1137,6 +1146,7 @@ where
     let mut statuses: HashMap<(i32, i64), ibapi::orders::OrderStatus> = HashMap::new();
     for item in items {
         match item.map_err(|e| classify(e, false))? {
+            SubscriptionItem::Data(Orders::OpenOrder(d)) if is_what_if(&d.order) => {}
             SubscriptionItem::Data(Orders::OpenOrder(d)) => data.push(d),
             SubscriptionItem::Data(Orders::OrderStatus(s)) => {
                 statuses.insert(map::order_key(s.client_id, s.order_id, s.perm_id), s);
@@ -1389,7 +1399,8 @@ impl Watcher {
     /// Another client's order in this account; our own are the event thread's.
     fn opened(&mut self, data: OrderData) -> Result<(), Closed> {
         let o = &data.order;
-        if o.client_id == self.client.client_id()
+        if is_what_if(o)
+            || o.client_id == self.client.client_id()
             || !(o.account.is_empty() || o.account == self.account)
         {
             return Ok(());
@@ -1532,7 +1543,7 @@ fn spawn_event_thread(
                 let now = Timestamp::now();
                 let event = match item {
                     Ok(SubscriptionItem::Data(OrderUpdate::OpenOrder(d)))
-                        if !ours(&d.order.account) =>
+                        if !ours(&d.order.account) || is_what_if(&d.order) =>
                     {
                         None
                     }
@@ -1590,6 +1601,31 @@ fn spawn_event_thread(
     Ok(())
 }
 
+fn margin(initial: Option<f64>, maintenance: Option<f64>, equity: Option<f64>) -> Option<Margin> {
+    Some(Margin {
+        initial: initial?,
+        maintenance: maintenance?,
+        equity: equity?,
+    })
+}
+
+/// What IB's answer to a what-if order says about margin. An answer with a warning and nothing
+/// else says nothing.
+fn margin_change(state: &OrderState) -> Option<MarginChange> {
+    Some(MarginChange {
+        before: margin(
+            state.initial_margin_before,
+            state.maintenance_margin_before,
+            state.equity_with_loan_before,
+        )?,
+        after: margin(
+            state.initial_margin_after,
+            state.maintenance_margin_after,
+            state.equity_with_loan_after,
+        )?,
+    })
+}
+
 fn parse_money(value: &str) -> f64 {
     value.parse().unwrap_or(0.0)
 }
@@ -1616,7 +1652,15 @@ impl Broker for IbkrBroker {
     }
 
     fn account(&mut self) -> Result<Account, BrokerError> {
-        let tags = ["TotalCashValue", "BuyingPower", "NetLiquidation"];
+        let tags = [
+            "TotalCashValue",
+            "BuyingPower",
+            "NetLiquidation",
+            "InitMarginReq",
+            "MaintMarginReq",
+            "EquityWithLoanValue",
+        ];
+        let (mut initial, mut maintenance, mut with_loan) = (None, None, None);
         let subscription = self
             .client
             .account_summary(AccountGroup("All".into()), &tags)
@@ -1628,6 +1672,7 @@ impl Broker for IbkrBroker {
             cash: 0.0,
             buying_power: 0.0,
             equity: 0.0,
+            margin: None,
         };
         for item in subscription.timeout_iter(self.timeout) {
             match item.map_err(|e| classify(e, false))? {
@@ -1644,6 +1689,9 @@ impl Broker for IbkrBroker {
                         }
                         "BuyingPower" => account.buying_power = v,
                         "NetLiquidation" => account.equity = v,
+                        "InitMarginReq" => initial = Some(v),
+                        "MaintMarginReq" => maintenance = Some(v),
+                        "EquityWithLoanValue" => with_loan = Some(v),
                         _ => {}
                     }
                 }
@@ -1652,6 +1700,7 @@ impl Broker for IbkrBroker {
             }
         }
         subscription.cancel();
+        account.margin = margin(initial, maintenance, with_loan);
         Ok(account)
     }
 
@@ -1867,6 +1916,23 @@ impl Broker for IbkrBroker {
                 "IB sent no prices for {instrument}"
             ))),
         }
+    }
+
+    /// A what-if order: IB works it out and places nothing. It leaves the other working orders out
+    /// of its figures.
+    fn margin(&mut self, spec: &OrderSpec) -> Result<MarginChange, BrokerError> {
+        let order = map::order(spec, &ClientOrderId::new(WHAT_IF), &self.account);
+        let state = self
+            .client
+            .analyze_order(
+                self.client.next_order_id(),
+                &map::contract(&spec.instrument),
+                &order,
+            )
+            // Nothing is placed, so there is no outcome to be unsure of.
+            .map_err(|e| classify(e, false))?;
+        margin_change(&state)
+            .ok_or_else(|| BrokerError::Other("IB's answer has no margin figures".into()))
     }
 
     fn place(&mut self, request: &OrderRequest) -> Result<Order, BrokerError> {
@@ -2349,6 +2415,36 @@ mod quote_tests {
             assert_eq!((q.close, q.time), (Some(457.31), None));
             assert!(!map::is_live(&q));
         }
+    }
+
+    #[test]
+    fn a_what_if_answer_with_only_a_warning_has_no_margin() {
+        use ibapi::orders::OrderState;
+        let warning = OrderState {
+            warning_text: "check your price".into(),
+            ..OrderState::default()
+        };
+        assert!(super::margin_change(&warning).is_none());
+        let full = OrderState {
+            initial_margin_before: Some(0.0),
+            maintenance_margin_before: Some(0.0),
+            equity_with_loan_before: Some(10_000.0),
+            initial_margin_after: Some(7_656.73),
+            maintenance_margin_after: Some(6_655.48),
+            equity_with_loan_after: Some(10_273.89),
+            ..OrderState::default()
+        };
+        let change = super::margin_change(&full).unwrap();
+        assert_eq!(change.after.initial, 7_656.73);
+        assert_eq!(change.before.equity, 10_000.0);
+    }
+
+    #[test]
+    fn what_if_answers_are_not_orders() {
+        let mut order = ibapi::orders::Order::default();
+        assert!(!super::is_what_if(&order));
+        order.order_ref = super::WHAT_IF.into();
+        assert!(super::is_what_if(&order));
     }
 
     #[test]

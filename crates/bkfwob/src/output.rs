@@ -178,17 +178,25 @@ pub fn time(t: Timestamp) -> String {
 }
 
 pub fn account(a: &Account) -> Rows {
-    record(
-        vec![
-            ("account", a.id.clone()),
-            ("mode", a.mode.to_string()),
-            ("currency", a.currency.clone()),
-            ("cash", money(a.cash)),
-            ("buying_power", money(a.buying_power)),
-            ("equity", money(a.equity)),
-        ],
-        a,
-    )
+    let mut pairs = vec![
+        ("account", a.id.clone()),
+        ("mode", a.mode.to_string()),
+        ("currency", a.currency.clone()),
+        ("cash", money(a.cash)),
+        ("buying_power", money(a.buying_power)),
+        ("equity", money(a.equity)),
+    ];
+    if let Some(m) = &a.margin {
+        pairs.extend([
+            ("margin_equity", money(m.equity)),
+            ("initial_margin", money(m.initial)),
+            ("maintenance_margin", money(m.maintenance)),
+            ("available", money(m.available())),
+            ("excess", money(m.excess())),
+            ("margin_used", format!("{:.1}%", m.used_pct())),
+        ]);
+    }
+    record(pairs, a)
 }
 
 pub fn positions(list: &[Position]) -> Rows {

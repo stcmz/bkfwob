@@ -13,8 +13,8 @@ Every order goes through one path, the desk:
 
 1. **Guardrails.** The kill switch, what the broker supports, then the limits: per-order, daily
    and position notional; open orders; orders per minute; symbol lists; a collar on limit prices
-   that are far through the market; a fresh quote for market orders; and no sell larger than the
-   position, counting sells already working. A refusal is journaled and nothing is sent (exit 3).
+   that are far through the market; a fresh quote for market orders; no sell larger than the
+   position, counting sells already working; and the [margin](#margin) an opening order takes. A refusal is journaled and nothing is sent (exit 3).
 2. **Write-ahead.** The order gets a client id (`bk-YYYYMMDD-NNNN`) and is journaled to disk
    *before* the broker sees it.
 3. **Classified outcome.** A rejection is final. A lost reply leaves the order `unknown`: it is
@@ -76,6 +76,27 @@ Each kind has its own limits (`[limits.option]`, `[limits.future]`, `[limits.for
   hours.
 
 Combos and futures options are not supported.
+
+## Margin
+
+Set `[broker] account_type` to what the account is: `cash`, `margin` (the default) or
+`portfolio-margin`.
+
+- **The figures are the broker's.** Before an order that opens something, bkfwob asks IB what margin
+  it would take (a "what-if" order, which places nothing). IB answers by what the account really is,
+  its own house rules included; the published formulas can be off by half. No answer, no order
+  (`margin-unknown`), and an order IB says it would reject is not sent (`broker-would-reject`).
+- **The limit:** `[limits] max_margin_pct` (50) is the largest share of equity that may be tied up
+  (`margin-limit`). IB leaves working orders out of its answer, so bkfwob asks about each of those
+  too and adds them up, which takes a moment for each.
+- **Getting out is never held up.** An order that only shrinks a position is not checked, and one that
+  lowers the margin passes whatever is in use.
+- **A cash account** cannot borrow: no shorts, no uncovered calls, and a buy or an uncovered put needs
+  that much cash not already spoken for (`cash-account`). `max_margin_pct` does not apply.
+
+`bkfwob account` shows the margin in use and what is left, `status` the limit, and `preview` what an
+order would change. Margin is what the broker holds back, not the most a position can lose. It grows
+when the market moves against the position, and bkfwob only looks at it when an order is sent.
 
 ## One connection for everything: `bkfwob serve`
 

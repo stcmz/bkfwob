@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use bkfwob_core::guard::Limits;
+use bkfwob_core::margin::AccountType;
 use bkfwob_core::state::StateDir;
 use bkfwob_core::types::Mode;
 use serde::{Deserialize, Serialize};
@@ -60,6 +61,8 @@ pub struct BrokerConfig {
     pub kind: BrokerKind,
     /// `paper` (default) or `live`. Live also needs `BKFWOB_LIVE=1` in the environment.
     pub mode: Mode,
+    /// What the account may borrow. The broker calculates margin by what the account really is.
+    pub account_type: AccountType,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,6 +163,9 @@ impl Config {
         if !(0.0..100.0).contains(&l.collar_pct) {
             bail!("[limits] collar_pct must be in [0, 100)");
         }
+        if !(0.0..=100.0).contains(&l.max_margin_pct) {
+            bail!("[limits] max_margin_pct must be from 0 (off) to 100");
+        }
         Ok(())
     }
 
@@ -217,6 +223,23 @@ mod tests {
     fn nonsense_limits_are_refused() {
         assert!(Config::parse("[limits]\nmax_order_notional = 0.0\n").is_err());
         assert!(Config::parse("[limits]\ncollar_pct = 150.0\n").is_err());
+        assert!(Config::parse("[limits]\nmax_margin_pct = 101.0\n").is_err());
+    }
+
+    #[test]
+    fn account_types() {
+        let of = |text: &str| Config::parse(text).map(|c| c.broker.account_type);
+        assert_eq!(of("").unwrap(), AccountType::Margin);
+        for (name, kind) in [
+            ("cash", AccountType::Cash),
+            ("margin", AccountType::Margin),
+            ("portfolio-margin", AccountType::PortfolioMargin),
+        ] {
+            let text = format!("[broker]\naccount_type = \"{name}\"\n");
+            assert_eq!(of(&text).unwrap(), kind);
+            assert_eq!(kind.to_string(), name);
+        }
+        assert!(of("[broker]\naccount_type = \"ira\"\n").is_err());
     }
 
     /// Every key the config accepts, as `section.key`, from serializing one with every optional

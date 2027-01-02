@@ -14,6 +14,7 @@ use bkfwob_core::clock::{EXCHANGE_TZ, exchange_date};
 use bkfwob_core::contract::{ChainQuery, expiring};
 use bkfwob_core::desk::{Preview, Reconciliation, broker_error_of};
 use bkfwob_core::journal::{Entry, Journal};
+use bkfwob_core::margin::AccountType;
 use bkfwob_core::tokens::{OrderTokens, is_symbol};
 use bkfwob_core::types::{
     AssetKind, ClientOrderId, Instrument, Mode, Order, OrderChange, Position, Side,
@@ -600,6 +601,10 @@ fn status(
         ),
         ("broker", target.kind.to_string()),
         ("mode", target.mode.to_string()),
+        (
+            "account type",
+            target.config.broker.account_type.to_string(),
+        ),
         ("state", state.scope_dir().display().to_string()),
         (
             "halted",
@@ -633,6 +638,20 @@ fn status(
             let recent = book.submissions_within(now, SignedDuration::from_secs(60));
             pairs.push(("account", session.account.id.clone()));
             pairs.push(("equity", money(session.account.equity)));
+            if let Some(m) = &session.account.margin {
+                let limit = match session.desk.account_type() {
+                    AccountType::Cash => String::new(),
+                    _ if limits.max_margin_pct > 0.0 => {
+                        format!(", limit {}%", num(limits.max_margin_pct))
+                    }
+                    _ => ", no limit".into(),
+                };
+                pairs.push((
+                    "margin used",
+                    format!("{} ({:.1}%{limit})", money(m.initial), m.used_pct()),
+                ));
+                pairs.push(("margin available", money(m.available())));
+            }
             pairs.push((
                 "working orders",
                 session.desk.open_orders()?.len().to_string(),
@@ -868,6 +887,15 @@ fn preview_rows(p: &Preview) -> Rows {
                 num((a.est_shares * 1e4).round() / 1e4),
             ));
             pairs.push(("est. notional", money(a.est_notional)));
+            if let Some(m) = &a.margin {
+                pairs.push(("margin before", money(m.initial_before)));
+                if m.working_orders > 0.0 {
+                    pairs.push(("margin for working orders", money(m.working_orders)));
+                }
+                pairs.push(("margin after", money(m.initial_after)));
+                pairs.push(("margin used after", format!("{:.1}%", m.used_pct_after)));
+                pairs.push(("available after", money(m.available_after)));
+            }
         }
         (None, None) => {}
     }

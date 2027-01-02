@@ -6,6 +6,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::contract::{ChainQuery, ContractTerms, OptionChain};
+use crate::margin::MarginChange;
 use crate::refusal::{Refusal, RefusalCode};
 use crate::types::{
     Account, AssetKind, ClientOrderId, Fill, Instrument, Order, OrderKind, OrderRequest, OrderSpec,
@@ -252,6 +253,11 @@ pub trait Broker: Send {
     fn option_chain(&mut self, _query: &ChainQuery) -> Result<OptionChain, BrokerError> {
         Err(BrokerError::Unsupported("option chains".into()))
     }
+    /// What `spec` would do to the account's margin if it filled now, without placing it.
+    /// [`BrokerError::Rejected`] means the broker would not take the order.
+    fn margin(&mut self, _spec: &OrderSpec) -> Result<MarginChange, BrokerError> {
+        Err(BrokerError::Unsupported("margin figures".into()))
+    }
     fn place(&mut self, request: &OrderRequest) -> Result<Order, BrokerError>;
     /// Replace a working order's terms with `spec` (the whole new spec, not a delta).
     fn modify(&mut self, id: &ClientOrderId, spec: &OrderSpec) -> Result<Order, BrokerError>;
@@ -306,6 +312,9 @@ impl<B: Broker + ?Sized> Broker for Box<B> {
     }
     fn option_chain(&mut self, query: &ChainQuery) -> Result<OptionChain, BrokerError> {
         (**self).option_chain(query)
+    }
+    fn margin(&mut self, spec: &OrderSpec) -> Result<MarginChange, BrokerError> {
+        (**self).margin(spec)
     }
     fn place(&mut self, request: &OrderRequest) -> Result<Order, BrokerError> {
         (**self).place(request)

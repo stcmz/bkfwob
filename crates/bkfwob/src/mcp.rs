@@ -32,6 +32,7 @@ use bkfwob_core::broker::{BrokerError, BrokerEvent};
 use bkfwob_core::contract::ChainQuery;
 use bkfwob_core::desk::{Desk, broker_error_of, refusal_of};
 use bkfwob_core::guard::{LIVE_ENV, live_gate};
+use bkfwob_core::margin::Margin;
 use bkfwob_core::types::{
     AssetKind, ClientOrderId, Instrument, Mode, OrderChange, OrderKind, OrderSpec, Qty,
     Session as Hours, Side, Tif, Trail,
@@ -85,6 +86,11 @@ a refusal by splitting or resizing orders to slip under a limit — report it.
 
 An error saying an order's outcome is unknown means it may or may not exist at the broker; it is \
 never re-sent automatically. Check `bkfwob_orders` rather than placing it again.
+
+For an order that opens something, the preview's `assessment.margin` is the broker's own figure for \
+the margin in use once it and every other working order has filled. `margin-limit`, \
+`broker-would-reject` and `margin-unknown` are refusals about it. Margin is what the broker holds \
+back, not the most a position can lose.
 
 To follow an order, call `bkfwob_wait_events` in a loop, passing the last answer's `next` as \
 `since`: it returns as soon as an order changes or fills.
@@ -412,6 +418,18 @@ impl Tokens {
     }
 }
 
+fn margin(m: &Margin) -> Value {
+    let cents = |v: f64| (v * 100.0).round() / 100.0;
+    json!({
+        "initial": m.initial,
+        "maintenance": m.maintenance,
+        "equity": m.equity,
+        "available": cents(m.available()),
+        "excess": cents(m.excess()),
+        "used_pct": cents(m.used_pct()),
+    })
+}
+
 /// What a tool works with.
 struct Inner {
     session: Session,
@@ -589,6 +607,9 @@ impl McpServer {
                 "broker": target.kind.to_string(),
                 "mode": target.mode,
                 "account": account.id,
+                "account_type": desk.account_type(),
+                "margin": account.margin.as_ref().map(margin),
+                "max_margin_pct": limits.max_margin_pct,
                 "read_only": read_only,
                 "halted": desk.halted().map(|h| json!({"reason": h.reason, "since": h.at})),
                 "working_orders": working,
@@ -611,13 +632,25 @@ impl McpServer {
         blocking(self.with(|inner, _| Ok(serde_json::to_value(inner.session.desk.limits())?))).await
     }
 
-    #[tool(description = "Cash, buying power and equity.")]
+    #[tool(
+        description = "Cash, buying power, equity and margin. Under `margin`, `available` is what is \
+                       left for new positions and `used_pct` the share of equity in use; the broker \
+                       closes positions itself when `excess` reaches 0. Do not compare margin with \
+                       buying_power, which is several times what is available."
+    )]
     async fn bkfwob_account(
         &self,
         Parameters(_): Parameters<Empty>,
     ) -> Result<CallToolResult, String> {
-        blocking(self.with(|inner, _| Ok(serde_json::to_value(inner.session.desk.account()?)?)))
-            .await
+        blocking(self.with(|inner, _| {
+            let account = inner.session.desk.account()?;
+            let mut out = serde_json::to_value(&account)?;
+            if let Some(m) = &account.margin {
+                out["margin"] = margin(m);
+            }
+            Ok(out)
+        }))
+        .await
     }
 
     #[tool(

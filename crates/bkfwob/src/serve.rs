@@ -22,6 +22,7 @@ use bkfwob_core::broker::{Broker, BrokerError, BrokerEvent, Capabilities};
 use bkfwob_core::contract::{ChainQuery, ContractTerms, OptionChain};
 use bkfwob_core::fake::FakeBroker;
 use bkfwob_core::guard::{LIVE_ENV, live_gate};
+use bkfwob_core::margin::MarginChange;
 use bkfwob_core::types::{
     Account, ClientOrderId, Fill, Instrument, Order, OrderRequest, OrderSpec, Position, Quote,
 };
@@ -172,6 +173,7 @@ enum Request {
     Contract { instrument: Instrument },
     OptionChain { query: ChainQuery },
     KnownClientIds,
+    Margin { spec: OrderSpec },
     Place { request: OrderRequest },
     Modify { id: ClientOrderId, spec: OrderSpec },
     Cancel { id: ClientOrderId },
@@ -369,6 +371,9 @@ impl Broker for RemoteBroker {
     fn known_client_ids(&mut self) -> Result<Vec<ClientOrderId>, BrokerError> {
         self.ask(&Request::KnownClientIds)
     }
+    fn margin(&mut self, spec: &OrderSpec) -> Result<MarginChange, BrokerError> {
+        self.ask(&Request::Margin { spec: spec.clone() })
+    }
     fn place(&mut self, request: &OrderRequest) -> Result<Order, BrokerError> {
         self.change(&Request::Place {
             request: request.clone(),
@@ -529,6 +534,7 @@ impl Server {
             }
             Request::OptionChain { query } => value(self.with(false, |b| b.option_chain(&query))?),
             Request::KnownClientIds => value(self.with(false, |b| b.known_client_ids())?),
+            Request::Margin { spec } => value(self.with(false, |b| b.margin(&spec))?),
             Request::Place { request } => {
                 self.check_halt()?;
                 value(self.with(true, |b| b.place(&request))?)

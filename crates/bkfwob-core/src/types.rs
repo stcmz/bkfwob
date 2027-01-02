@@ -12,6 +12,7 @@ use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 
 use crate::contract::Name;
+use crate::margin::Margin;
 use crate::status::OrderStatus;
 
 /// What kind of security an instrument is. Each has its own limits.
@@ -530,6 +531,8 @@ pub struct Account {
     pub cash: f64,
     pub buying_power: f64,
     pub equity: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin: Option<Margin>,
 }
 
 /// A quote snapshot. Any side may be missing outside market hours or for illiquid names.
